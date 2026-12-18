@@ -1,0 +1,45 @@
+# 本機設定與建置輸出
+config.env
+ad-port.ini
+build/*
+!build/.gitkeep
+dist/*
+!dist/.gitkeep
+
+# 絕對不要提交版權 ROM、存檔、大型字型與執行檔
+roms/*
+!roms/.gitkeep
+assets/fonts/*.ttf
+assets/fonts/*.otf
+*.bin
+*.md
+!README.md
+!docs/**/*.md
+!translation/**/*.md
+*.gen
+*.smd
+*.srm
+*.sav
+*.state*
+*.exe
+*.dll
+*.pdb
+*.obj
+*.lib
+*.mp4
+*.log
+
+# 早期測試腳本（已被 tools/hd/build_zhtw.py 取代）
+tools/hd/build_aa_pack.py
+tools/hd/preview_sarasa.py
+
+# 獨立上游參考與第三方 git clone（避免巢狀 git 衝突）
+reference/
+third_party/
+
+# Python / IDE / OS 暫存檔
+__pycache__/
+*.pyc
+.venv/
+.DS_Store
+Thumbs.db

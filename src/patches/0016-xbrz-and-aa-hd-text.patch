@@ -1,0 +1,2409 @@
+diff --git a/runner/game_spec.h b/runner/game_spec.h
+index a135a9b..784a75f 100644
+--- a/runner/game_spec.h
++++ b/runner/game_spec.h
+@@ -303,3 +303,11 @@ typedef struct GameSpec {
+  * link time; game-specific implementation belongs in the game repository.
+  */
+ extern const GameSpec g_game_spec;
++
++/*
++ * Fast-forward requested by game code, e.g. from an instruction hook while a
++ * CPU opponent is thinking: guest frames per presented frame, <= 1 = none.
++ * The runner takes the larger of this and the right-trigger speed, capped at
++ * GENESIS_FF_MAX, with the same exclusions (turbo, netplay, measurement).
++ */
++extern volatile double g_game_ff_request;
+diff --git a/runner/gamepad.c b/runner/gamepad.c
+index 24e04ef..cf2fc72 100644
+--- a/runner/gamepad.c
++++ b/runner/gamepad.c
+@@ -183,6 +183,18 @@ int gamepad_turbo_held(void)
+     return SDL_GameControllerGetButton(s_pad[0], SDL_CONTROLLER_BUTTON_BACK);
+ }
+ 
++int gamepad_right_trigger(void)
++{
++    if (!s_pad[0]) return 0;
++    int v = SDL_GameControllerGetAxis(s_pad[0], SDL_CONTROLLER_AXIS_TRIGGERRIGHT);
++    return v < 0 ? 0 : v;
++}
++
++int gamepad_button_y_held(void)
++{
++    return s_pad[0] ? SDL_GameControllerGetButton(s_pad[0], SDL_CONTROLLER_BUTTON_Y) : 0;
++}
++
+ uint32_t gamepad_overlay_mask(void)
+ {
+     SDL_GameController *c = s_pad[0];
+diff --git a/runner/gamepad.h b/runner/gamepad.h
+index 9913dee..f9c23e8 100644
+--- a/runner/gamepad.h
++++ b/runner/gamepad.h
+@@ -47,6 +47,9 @@ uint16_t gamepad_player_mask(int player);
+ int gamepad_player_connected(int player);
+ 
+ int     gamepad_turbo_held(void);
++/* Player 1's right trigger, 0 (released) .. 32767 (fully pressed); 0 without a pad.
++ * Drives the analog fast-forward in main.c. */
++int     gamepad_right_trigger(void);
+ int     gamepad_consume_quicksave(void);
+ int     gamepad_consume_quickload(void);
+ 
+diff --git a/runner/m68k_interp.c b/runner/m68k_interp.c
+index 1290d52..9fb67a2 100644
+--- a/runner/m68k_interp.c
++++ b/runner/m68k_interp.c
+@@ -1403,6 +1403,11 @@ M68kiStatus m68k_interp_run_framed(uint32_t entry_pc, uint32_t *out_exit_pc) {
+     g_m68ki_insn_count = 0;
+     g_m68ki_discover_count = 0;
+     if (out_exit_pc) *out_exit_pc = 0;
++    /* The guard catches runaways, not waiting: a capsule that runs a whole
++     * menu (wait for V-int, read the pad, repeat) keeps frames advancing and
++     * may legitimately run for minutes. Count instructions per frame. */
++    extern uint64_t g_frame_count;
++    uint64_t guard_frame = g_frame_count;
+ 
+     int depth = 0;
+     for (;;) {
+@@ -1453,6 +1458,10 @@ M68kiStatus m68k_interp_run_framed(uint32_t entry_pc, uint32_t *out_exit_pc) {
+         else if (ins.mnemonic == MN_RTS || ins.mnemonic == MN_RTR)
+             depth--;
+ 
++        if (g_frame_count != guard_frame) {
++            guard_frame = g_frame_count;
++            g_m68ki_insn_count = 0;
++        }
+         if (++g_m68ki_insn_count > M68KI_INSN_GUARD) {
+             g_m68ki_bad_pc = g_cpu.PC; return M68KI_HALT_GUARD;
+         }
+diff --git a/runner/main.c b/runner/main.c
+index 60a0cce..9ddc598 100644
+--- a/runner/main.c
++++ b/runner/main.c
+@@ -231,6 +231,10 @@ static uint32_t *s_framebuf = s_native_storage; /* ARGB8888 */
+ static GameVideoFrame s_video_frame;
+ static SDL_Renderer *s_video_renderer;
+ static SDL_Texture **s_video_texture;
++/* HD tile-pack presentation (video/genesis_vdp.c): GENESIS_HD_PACK=<pack>,
++ * GENESIS_HD_SCALE=2|4 (default 4). F10 toggles between HD and the original. */
++static int s_hd_on, s_hd_available;
++static SDL_Texture *s_hd_texture;
+ 
+ /* â”€â”€ Present-time screen-color LUT (verified-enhancement video) â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+  * Opt-in via GENESIS_SCREEN={raw,crt,trinitron,composite,linear}; default
+@@ -530,6 +534,12 @@ static int display_logical_width(void)
+     return s_screen_width == 256 ? 320 : s_screen_width;
+ }
+ 
++/* Screen pixels (1x) the presented canvas has on each side of the picture. */
++static int hd_canvas_margin(void)
++{
++    return s_hd_on && !ws_armed() ? gvdp_hd_margin() : 0;
++}
++
+ static void update_render_logical_size(SDL_Renderer *renderer)
+ {
+     static SDL_Renderer *s_last_renderer = NULL;
+@@ -549,7 +559,9 @@ static void update_render_logical_size(SDL_Renderer *renderer)
+         /* Integer scale keeps the 224 lines unstretched (square pixels). */
+         h = g_app_config.integer_scale ? display_logical_height() : ws_canvas_h();
+     } else {
+-        w = display_logical_width();
++        /* HD side margins (GENESIS_HD_MARGIN): the canvas is wider by the margin on
++         * each side; a 1x frame is presented in its middle. */
++        w = display_logical_width() + 2 * hd_canvas_margin();
+         h = display_logical_height();
+     }
+ 
+@@ -1658,6 +1670,16 @@ int runner_write_screenshot_file(const char *path)
+                             MAX_SCREEN_WIDTH) == 0;
+     if (ok)
+         fprintf(stderr, "[SCREENSHOT] wrote %s\n", resolved);
++    /* With an HD pack, also <name>.hd.png at the HD resolution. */
++    if (ok && s_hd_on && g_hd_frame_w > 0 && g_hd_frame_h > 0) {
++        char hd_path[600];
++        size_t n = strlen(resolved);
++        if (n > 4 && !strcmp(resolved + n - 4, ".png")) n -= 4;
++        snprintf(hd_path, sizeof hd_path, "%.*s.hd.png", (int)n, resolved);
++        if (png_write_argb(hd_path, g_hd_frame, g_hd_frame_w, g_hd_frame_h,
++                           GENESIS_HD_STRIDE) == 0)
++            fprintf(stderr, "[SCREENSHOT] wrote %s\n", hd_path);
++    }
+     else
+         fprintf(stderr, "[SCREENSHOT] failed to write %s\n", resolved);
+     return ok;
+@@ -2421,6 +2443,8 @@ static void replay_view(GenesisReplayView *v,int apply)
+     }
+ }
+ 
++volatile double g_game_ff_request = 0.0;   /* game_spec.h */
++
+ int main(int argc, char *argv[])
+ {
+     init_exe_dir(argv[0]);
+@@ -2952,6 +2976,15 @@ int main(int argc, char *argv[])
+     /* --- SDL init ---
+      * GAMECONTROLLER enables XInput (Xbox pads) and HID gamepads via SDL's
+      * controller database. Init is non-fatal if no controller is attached. */
++#ifdef _WIN32
++    /* Windows display scaling (125 %, 150 %, 200 %): without these the process is
++     * DPI-unaware, renders at 100 % and Windows stretches the window with a soft
++     * filter. With them SDL works as on macOS Retina: window sizes in points,
++     * renderer output in physical pixels (SDL_WINDOW_ALLOW_HIGHDPI).
++     * Normal priority: the environment variables of the same name still override. */
++    SDL_SetHint(SDL_HINT_WINDOWS_DPI_AWARENESS, "permonitorv2");
++    SDL_SetHint(SDL_HINT_WINDOWS_DPI_SCALING, "1");
++#endif
+     if (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_AUDIO | SDL_INIT_EVENTS
+                  | SDL_INIT_GAMECONTROLLER) != 0) {
+         fprintf(stderr, "SDL_Init: %s\n", SDL_GetError());
+@@ -3005,6 +3038,34 @@ int main(int argc, char *argv[])
+     int test_hidden = getenv("LNG_SCRIPT") && getenv("LNG_TEST_HIDDEN");
+     Uint32 win_flags = ((benchmark_frames || test_hidden) ? SDL_WINDOW_HIDDEN : SDL_WINDOW_SHOWN)
+                      | SDL_WINDOW_RESIZABLE | SDL_WINDOW_ALLOW_HIGHDPI;
++    {   /* HD tile pack (presentation only). */
++        const char *pack = getenv("GENESIS_HD_PACK");
++        const char *scale = getenv("GENESIS_HD_SCALE");
++        int sc = scale && *scale ? atoi(scale) : 4;
++        if (pack && *pack) {
++            int n = gvdp_hd_load_pack(pack);
++            if (n < 0) fprintf(stderr, "[HD] cannot load pack %s\n", pack);
++            else {
++                gvdp_hd_set_scale(sc);
++                fprintf(stderr, "[HD] pack %s: %d tiles, scale %d\n", pack, n, gvdp_hd_scale());
++            }
++        } else if (scale && *scale) {
++            gvdp_hd_set_scale(sc);   /* no pack: pixel-doubled, for tests */
++        }
++        s_hd_available = s_hd_on = gvdp_hd_scale() != 0;
++        if (s_hd_on) win_flags |= SDL_WINDOW_ALLOW_HIGHDPI;
++        /* GENESIS_HD_MARGIN=<px>: side margins of the HD frame in screen pixels
++         * (39 = 16:9 for a 320x224 picture); the game may draw into them. */
++        const char *margin = getenv("GENESIS_HD_MARGIN");
++        if (s_hd_on && margin && *margin) {
++            gvdp_hd_set_margin(atoi(margin));
++            if (hd_canvas_margin()) {
++                win_w += 2 * hd_canvas_margin() * win_scale;
++                fprintf(stderr, "[HD] side margins %d px (canvas %dx224)\n",
++                        gvdp_hd_margin(), 320 + 2 * gvdp_hd_margin());
++            }
++        }
++    }
+     /* Launcher tri-state: 1 = borderless (desktop resolution, letterboxed by
+      * SDL_RenderSetLogicalSize), 2 = exclusive (real mode change). */
+     if (!benchmark_frames) {
+@@ -3460,6 +3521,12 @@ session_begin:;
+     int running = 1;
+     int window_close_requested = 0;
+     int turbo   = start_turbo;   /* F5 toggles turbo (uncapped frame rate, no audio) */
++    /* Analog fast-forward (right trigger): guest frames per presented frame. */
++    double ff_speed = 1.0, ff_acc = 0.0;
++    int    ff_active = 0;
++    double ff_max = 128.0;
++    { const char *e = getenv("GENESIS_FF_MAX");
++      if (e && atof(e) >= 1.0) ff_max = atof(e); }
+     uint32_t prev_overlay_pad = 0;
+     genesis_local_states_configure(*s_data_dir?s_data_dir:s_exe_dir, g_app_config.rewind_enabled &&
+                                    (!g_game_spec.state_unavailable_reason ||
+@@ -3566,7 +3633,14 @@ session_begin:;
+                     overlay_request = 1; continue;
+                 }
+ #if !RECOMP_LAUNCHER
+-                if (ev.key.keysym.sym == SDLK_ESCAPE) { running = 0; window_close_requested = 1; break; }
++                if (ev.key.keysym.sym == SDLK_ESCAPE) {
++                    if (!ev.key.repeat &&
++                        (SDL_GetWindowFlags(window) & SDL_WINDOW_FULLSCREEN_DESKTOP)) {
++                        SDL_SetWindowFullscreen(window, 0);
++                        update_render_logical_size(renderer);
++                    }
++                    continue;
++                }
+ #endif
+ 
+                 /* Fullscreen toggle: F11, Alt+Enter, or Cmd/Ctrl+F.
+@@ -3619,6 +3693,11 @@ session_begin:;
+                 /* [SND-TRACE] F12 = dump the sound-command lifecycle ring AND
+                  * the [CHIP-TRACE] FM/PSG register-write stream, coincidentally
+                  * so the two snapshots line up for native-vs-oracle A/B. */
++                if (ev.key.keysym.sym == SDLK_F10 && !ev.key.repeat && s_hd_available) {
++                    s_hd_on = !s_hd_on;
++                    fprintf(stderr, "[HD] %s\n", s_hd_on ? "on" : "off (original graphics)");
++                    continue;
++                }
+                 if (ev.key.keysym.sym == SDLK_F12) {
+                     /* chip_ring = shared stream (both builds); snd_ring = own only. */
+                     { extern void chip_trace_dump(const char *path); chip_trace_dump("chip_ring.txt"); }
+@@ -3658,9 +3737,9 @@ session_begin:;
+         input_set_gameplay_blocked(recomp_runtime_ui_is_open(s_runtime_ui.ui));
+ #endif
+ 
+-        /* Controller shoulder taps: LB = quicksave slot 1, RB = quickload
+-         * slot 1. Edge-triggered inside gamepad_handle_event so a single
+-         * press fires once even at 60 Hz polling. */
++        /* Single-tap LB/RB quicksave/quickload disabled for strategy gameplay safety
++         * (prevents accidentally bumping RB and losing turn progress). */
++#if 0
+         {
+             int save_slot = gamepad_consume_quicksave();
+             int load_slot = gamepad_consume_quickload();
+@@ -3680,6 +3759,7 @@ session_begin:;
+                 else runner_load_state_file(slot_name);
+             }
+         }
++#endif
+ 
+         /* Tab OR controller Back = hold for turbo */
+         { const Uint8 *ks = SDL_GetKeyboardState(NULL);
+@@ -3690,7 +3770,31 @@ session_begin:;
+ #if GENESIS_HAS_RECOMP_NET
+           if (genesis_netplay_active()) turbo = 0;
+ #endif
+-          audio_set_playback_enabled(!turbo); }
++          /* Analog fast-forward: player-1 right trigger maps 0..100 % to
++           * 1x..GENESIS_FF_MAX (default 128x), quadratic for fine control at
++           * low speeds. Every guest frame still runs; only every n-th frame
++           * is presented, so the pacer keeps the display rate and the guest
++           * runs n times as fast. Audio mutes like turbo while active. */
++          { int rt = gamepad_right_trigger();
++            double x = rt <= 2000 ? 0.0 : (double)(rt - 2000) / 30767.0;
++            if (x > 1.0) x = 1.0;
++            ff_speed = 1.0 + (ff_max - 1.0) * x * x;
++            { double req = g_game_ff_request;
++              if (req > ff_max) req = ff_max;
++              if (req > ff_speed) ff_speed = req; }
++            if (turbo || runtime_measure_frames) ff_speed = 1.0;
++#if GENESIS_HAS_RECOMP_NET
++            if (genesis_netplay_active()) ff_speed = 1.0;
++#endif
++            ff_active = ff_speed > 1.05;
++            /* The speed fell (e.g. 128x -> 2x): the frames counted towards the old
++             * speed are no backlog for the new one, or every frame would be presented
++             * – normal speed – until ff_acc had run down. */
++            if (ff_active && ff_acc >= ff_speed) ff_acc = ff_speed - 1.0; }
++          /* HD frame only for frames that will be presented. */
++          g_hd_frame_request = s_hd_on && !benchmark_frames &&
++                               (!ff_active || ff_acc + 1.0 >= ff_speed);
++          audio_set_playback_enabled(!turbo && !ff_active); }
+ 
+ #if GENESIS_HAS_RECOMP_NET
+         if (genesis_netplay_active()) {
+@@ -3948,8 +4052,8 @@ session_begin:;
+          * is being recorded so --wav works with --turbo for headless
+          * paired captures. */
+         { extern int audio_wav_active(void);
+-          if (!turbo || audio_wav_active())
+-            audio_flush(frame_num, !turbo,
++          if (!(turbo || ff_active) || audio_wav_active())
++            audio_flush(frame_num, !(turbo || ff_active),
+                         (const int16_t *)s_fm_accum, s_fm_count,
+                         (const int16_t *)s_psg_accum, s_psg_count); }
+ 
+@@ -4063,10 +4167,19 @@ session_begin:;
+             runner_sram_autosave_tick(frame_num);
+ 
+         FRAME_PHASE(5);
++        /* Analog fast-forward: present only every ff_speed-th guest frame. */
++        int ff_present = 1;
++        if (ff_active) {
++            ff_acc += 1.0;
++            if (ff_acc >= ff_speed) ff_acc -= ff_speed;
++            else ff_present = 0;
++        } else {
++            ff_acc = 0.0;
++        }
+         /* Upload framebuffer to GPU texture. When a present-time color model
+          * is enabled, transform a COPY into s_present_buf and upload that â€”
+          * s_framebuf (the verified/hashed raw VDP output) is never modified. */
+-        if (!benchmark_frames) {
++        if (!benchmark_frames && ff_present) {
+         const uint32_t *present_src = s_framebuf;
+ #if RECOMP_LAUNCHER
+         if (!g_game_spec.video && s_runtime_ui.view_mode == RECOMP_RUNTIME_UI_VIEW_ADAPTIVE
+@@ -4188,6 +4301,25 @@ session_begin:;
+             }
+             peer_view_was_active = peer_view_is_active;
+         }
++        if (s_hd_on && g_hd_frame_w > 0 && g_hd_frame_h > 0 &&
++            present_src == s_framebuf && frame_texture == texture) {
++            if (!s_hd_texture) {
++                s_hd_texture = SDL_CreateTexture(renderer, SDL_PIXELFORMAT_ARGB8888,
++                    SDL_TEXTUREACCESS_STREAMING, GENESIS_HD_STRIDE, GENESIS_HD_ROWS);
++                if (s_hd_texture) SDL_SetTextureScaleMode(s_hd_texture, SDL_ScaleModeLinear);
++            }
++        }
++        if (s_hd_texture && s_hd_on && g_hd_frame_w > 0 && g_hd_frame_h > 0 &&
++            present_src == s_framebuf && frame_texture == texture) {
++            SDL_Rect hd = { 0, 0, g_hd_frame_w, g_hd_frame_h };
++            SDL_UpdateTexture(s_hd_texture, &hd, g_hd_frame, GENESIS_HD_STRIDE * (int)sizeof(uint32_t));
++            SDL_RenderCopy(renderer, s_hd_texture, &hd, NULL);
++        } else if (hd_canvas_margin()) {
++            int lw = 0, lh = 0, m = hd_canvas_margin();
++            SDL_RenderGetLogicalSize(renderer, &lw, &lh);
++            SDL_Rect mid = { m, 0, lw - 2 * m, lh };    /* 1x frame in the middle */
++            SDL_RenderCopy(renderer, frame_texture, &src, lw > 2 * m ? &mid : NULL);
++        } else
+         SDL_RenderCopy(renderer, frame_texture, &src, NULL);
+ #if GENESIS_HAS_RECOMP_NET
+         /* Process the peer INPUT and emit our CONFIRM before the blocking
+@@ -4289,7 +4421,7 @@ session_begin:;
+             (void)genesis_netplay_poll_admit();
+ #endif
+ 
+-        if (!turbo && !benchmark_frames) {
++        if (!turbo && !ff_active && !benchmark_frames) {
+             AudioHostTiming audio_timing;
+             audio_get_host_timing(&audio_timing);
+             host_timing_record(&host_timing, frame_num - 1,
+diff --git a/runner/rb_state.c b/runner/rb_state.c
+index 6e4659a..f14efea 100644
+--- a/runner/rb_state.c
++++ b/runner/rb_state.c
+@@ -40,8 +40,8 @@ _Static_assert(sizeof(g_ram) == 0x10000, "work RAM size changed");
+ #if UINTPTR_MAX == 0xFFFFFFFFFFFFFFFFu
+ /* 64-bit layouts (the host pointers inside are scrubbed by machine_rb_save). */
+ _Static_assert(sizeof(GVDP) == 65824, "GVDP changed: review machine_rb_save (pointers) and rb_state");
+-_Static_assert(sizeof(GenesisBus) == 24664, "GenesisBus changed: review machine_rb_save and rb_state");
+-_Static_assert(sizeof(GenesisMachine) == 90576, "GenesisMachine changed: review machine_rb_save and rb_state");
++_Static_assert(sizeof(GenesisBus) == 73840, "GenesisBus changed: review machine_rb_save and rb_state");
++_Static_assert(sizeof(GenesisMachine) == 139752, "GenesisMachine changed: review machine_rb_save and rb_state");
+ #endif
+ 
+ /* ---- sections ---------------------------------------------------------------- */
+diff --git a/runner/video/genesis_bus.c b/runner/video/genesis_bus.c
+index 6daf1c0..813911c 100644
+--- a/runner/video/genesis_bus.c
++++ b/runner/video/genesis_bus.c
+@@ -61,10 +61,11 @@ extern void glue_charge_68k_stall(uint32_t cycles);
+  *
+  * The audio chips themselves are rendered later from the stamped write queue,
+  * so this small synchronous model exists solely for CPU-visible status reads.
+- * It deliberately models BUSY as always clear; only timer flag B is currently
+- * needed by supported software. */
++ * It deliberately models BUSY as always clear; timer flags A and B are
++ * modelled (A added for Advanced Daisenryaku's SMPS driver). */
+ #define MASTER_CYCLES_PER_FRAME  (262ull * 3420ull)
+ #define YM_TIMER_B_MASTER_TICK   (16ull * 144ull * 7ull)
++#define YM_TIMER_A_MASTER_TICK   (144ull * 7ull)
+ 
+ static uint64_t ym_abs_z80_stamp(void)
+ {
+@@ -80,18 +81,26 @@ static uint64_t ym_abs_68k_stamp(void)
+ 
+ static void ym_timer_update(GenesisBus *b, uint64_t now)
+ {
+-    if (!b->ym_timer_b_running || b->ym_timer_b_period == 0 ||
+-        now < b->ym_timer_b_deadline)
+-        return;
+-
+-    if (b->ym_mode & 0x08u)             /* enable timer-B overflow flag */
+-        b->ym_status |= 0x02u;
+-
+-    /* Timer B is periodic while load/enable bit 1 remains set. Advance the
++    /* Both timers are periodic while their load bit remains set. Advance the
+      * deadline past 'now' without an unbounded catch-up loop. */
+-    uint64_t elapsed = now - b->ym_timer_b_deadline;
+-    uint64_t periods = elapsed / b->ym_timer_b_period + 1u;
+-    b->ym_timer_b_deadline += periods * b->ym_timer_b_period;
++    if (b->ym_timer_b_running && b->ym_timer_b_period != 0 &&
++        now >= b->ym_timer_b_deadline) {
++        if (b->ym_mode & 0x08u)         /* enable timer-B overflow flag */
++            b->ym_status |= 0x02u;
++        uint64_t elapsed = now - b->ym_timer_b_deadline;
++        uint64_t periods = elapsed / b->ym_timer_b_period + 1u;
++        b->ym_timer_b_deadline += periods * b->ym_timer_b_period;
++    }
++    /* Timer A (SMPS-style drivers that pace music on it, e.g. Advanced
++     * Daisenryaku: tempo on A, effects on B). */
++    if (b->ym_timer_a_running && b->ym_timer_a_period != 0 &&
++        now >= b->ym_timer_a_deadline) {
++        if (b->ym_mode & 0x04u)         /* enable timer-A overflow flag */
++            b->ym_status |= 0x01u;
++        uint64_t elapsed = now - b->ym_timer_a_deadline;
++        uint64_t periods = elapsed / b->ym_timer_a_period + 1u;
++        b->ym_timer_a_deadline += periods * b->ym_timer_a_period;
++    }
+ }
+ 
+ static void ym_write_side_effect(GenesisBus *b, uint8_t port, uint8_t val,
+@@ -106,14 +115,24 @@ static void ym_write_side_effect(GenesisBus *b, uint8_t port, uint8_t val,
+     if (bank != 0) return;              /* timers live in register bank 0 */
+ 
+     uint8_t reg = b->ym_addr[0];
+-    if (reg == 0x26u) {
++    if (reg == 0x24u || reg == 0x25u) {
++        if (reg == 0x24u)
++            b->ym_timer_a = (uint16_t)((b->ym_timer_a & 0x003u) | ((unsigned)val << 2));
++        else
++            b->ym_timer_a = (uint16_t)((b->ym_timer_a & 0x3FCu) | (val & 0x03u));
++        b->ym_timer_a_period =
++            (uint64_t)(1024u - (unsigned)b->ym_timer_a) * YM_TIMER_A_MASTER_TICK;
++    } else if (reg == 0x26u) {
+         b->ym_timer_b = val;
+         b->ym_timer_b_period =
+             (uint64_t)(256u - (unsigned)val) * YM_TIMER_B_MASTER_TICK;
+     } else if (reg == 0x27u) {
+-        /* Bits 4/5 clear timer A/B flags; bit 1 loads/runs timer B; bit 3
+-         * enables its overflow flag. RKA writes $3C (clear/stop), updates
+-         * $26, then writes $3A (clear/load/run). */
++        /* Bits 4/5 clear timer A/B flags; bits 0/1 load/run timer A/B; bits
++         * 2/3 enable their overflow flags. A timer (re)starts only when its
++         * load bit goes 0 -> 1 (hardware): drivers that rewrite $27 with the
++         * load bits still set on every tick must not restart the other timer.
++         * RKA writes $3C (clear/stop), updates $26, then $3A (clear/load/run). */
++        uint8_t prev = b->ym_mode;
+         if (val & 0x10u) b->ym_status &= 0xfeu;
+         if (val & 0x20u) b->ym_status &= 0xfdu;
+         b->ym_mode = val;
+@@ -122,11 +141,25 @@ static void ym_write_side_effect(GenesisBus *b, uint8_t port, uint8_t val,
+                 b->ym_timer_b_period =
+                     (uint64_t)(256u - (unsigned)b->ym_timer_b) *
+                     YM_TIMER_B_MASTER_TICK;
+-            b->ym_timer_b_running = 1;
+-            b->ym_timer_b_deadline = now + b->ym_timer_b_period;
++            if (!(prev & 0x02u) || !b->ym_timer_b_running) {
++                b->ym_timer_b_running = 1;
++                b->ym_timer_b_deadline = now + b->ym_timer_b_period;
++            }
+         } else {
+             b->ym_timer_b_running = 0;
+         }
++        if (val & 0x01u) {
++            if (b->ym_timer_a_period == 0)
++                b->ym_timer_a_period =
++                    (uint64_t)(1024u - (unsigned)b->ym_timer_a) *
++                    YM_TIMER_A_MASTER_TICK;
++            if (!(prev & 0x01u) || !b->ym_timer_a_running) {
++                b->ym_timer_a_running = 1;
++                b->ym_timer_a_deadline = now + b->ym_timer_a_period;
++            }
++        } else {
++            b->ym_timer_a_running = 0;
++        }
+     }
+ }
+ 
+diff --git a/runner/video/genesis_bus.h b/runner/video/genesis_bus.h
+index 5a57082..ee2716c 100644
+--- a/runner/video/genesis_bus.h
++++ b/runner/video/genesis_bus.h
+@@ -49,6 +49,10 @@ typedef struct GenesisBus {
+     uint8_t  ym_timer_b_running;
+     uint64_t ym_timer_b_deadline;       /* absolute scheduler master cycles    */
+     uint64_t ym_timer_b_period;         /* cached period in master cycles      */
++    uint16_t ym_timer_a;                /* registers $24 (bits 9..2) + $25 (1..0) */
++    uint8_t  ym_timer_a_running;
++    uint64_t ym_timer_a_deadline;       /* absolute scheduler master cycles    */
++    uint64_t ym_timer_a_period;         /* cached period in master cycles      */
+ 
+     /* Controllers / I-O. */
+     uint16_t pad[2];                    /* live button state (GPAD_* bits, 12) */
+@@ -65,7 +69,8 @@ typedef struct GenesisBus {
+      * $A130F1 overlay bit is set, or always when the range lies beyond ROM.
+      * Sonic 3 declares $200001-$2003FF odd-byte serial FRAM; raw-byte storage
+      * covers odd/even/both layouts uniformly. */
+-    uint8_t  sram[0x4000];              /* raw bus bytes from sram_base       */
++    uint8_t  sram[0x10000];             /* raw bus bytes from sram_base (64 KiB:
++                                         * Advanced Daisenryaku $200001-$20FFFF) */
+     uint32_t sram_base;                 /* sram_start & ~1                    */
+     uint32_t sram_end;                  /* inclusive end address              */
+     uint32_t sram_size;                 /* bytes spanned (0 = none)           */
+diff --git a/runner/video/genesis_machine.c b/runner/video/genesis_machine.c
+index bfbe22d..949053c 100644
+--- a/runner/video/genesis_machine.c
++++ b/runner/video/genesis_machine.c
+@@ -518,6 +518,159 @@ void genesis_indexed_sink_adapter(void *ctx,int line,const uint32_t *argb,int wi
+     if(pixels && pixels->argb)pixels->argb(pixels->user,line,argb,width);
+ }
+ 
++uint32_t g_hd_frame[GENESIS_HD_STRIDE * GENESIS_HD_ROWS];
++int g_hd_frame_w, g_hd_frame_h, g_hd_frame_request;
++
++static GenesisHdMarginArgbHook s_hd_margin_argb;
++static void *s_hd_margin_argb_user;
++void genesis_hd_set_margin_argb_hook(GenesisHdMarginArgbHook hook, void *user)
++{
++    s_hd_margin_argb = hook; s_hd_margin_argb_user = user;
++}
++
++#ifdef AD_ENABLE_XBRZ
++extern void ad_xbrz_scale(int factor, const uint32_t *src, uint32_t *dst, int w, int h);
++extern int  ad_mapzoom_active(void);
++#endif
++
++static uint32_t s_hd_src1x[GVDP_MAX_HEIGHT * GVDP_MAX_WIDTH];
++static uint32_t s_hd_xbrz[GENESIS_HD_ROWS * (GVDP_MAX_WIDTH * 4)];
++static uint8_t  s_hd_f_tag[GENESIS_HD_ROWS][GVDP_MAX_WIDTH * 4];
++static uint8_t  s_hd_f_alpha[GENESIS_HD_ROWS][GVDP_MAX_WIDTH * 4];
++static uint32_t s_hd_f_fg[GENESIS_HD_ROWS][GVDP_MAX_WIDTH * 4];
++static uint32_t s_hd_f_bg[GENESIS_HD_ROWS][GVDP_MAX_WIDTH * 4];
++static uint8_t  s_hd_f_zoom[GVDP_MAX_HEIGHT];
++static int      s_hd_f_w1x, s_hd_f_moff, s_hd_f_any_row;
++
++static inline uint32_t hd_blend_argb(uint32_t bg, uint32_t fg, uint8_t a)
++{
++    if (a == 0u) return bg;
++    if (a == 255u) return fg;
++    unsigned ia = 255u - (unsigned)a;
++    unsigned r = ((((bg >> 16) & 0xFFu) * ia + ((fg >> 16) & 0xFFu) * (unsigned)a) + 127u) / 255u;
++    unsigned g = ((((bg >>  8) & 0xFFu) * ia + ((fg >>  8) & 0xFFu) * (unsigned)a) + 127u) / 255u;
++    unsigned b = ((( bg        & 0xFFu) * ia + ( fg        & 0xFFu) * (unsigned)a) + 127u) / 255u;
++    return 0xFF000000u | (r << 16) | (g << 8) | b;
++}
++
++/* One raster row of the HD frame (scale S rows) after the 1x row is ready. */
++static void hd_frame_row(GVDP *vdp, int line, const uint8_t *idx1x, int width1x)
++{
++    static uint8_t hidx[4 * GENESIS_HD_STRIDE];
++    int S = gvdp_hd_scale();
++    if (S < 2 || line < 0 || (line + 1) * S > GENESIS_HD_ROWS) return;
++    int moff = gvdp_hd_margin() * S;                    /* side margins, black unless drawn */
++    int w = gvdp_render_scanline_hd(vdp, line, hidx, GENESIS_HD_STRIDE);
++    int margins_drawn = w && gvdp_hd_margin_drawn();
++    int supported = (w != 0);
++    if (!w) {   /* unsupported mode: repeat the 1x row */
++        w = width1x * S;
++        if (w + 2 * moff > GENESIS_HD_STRIDE) { moff = 0; if (w > GENESIS_HD_STRIDE) w = GENESIS_HD_STRIDE; }
++        for (int r = 0; r < S; r++)
++            for (int x = 0; x < w; x++) hidx[r * GENESIS_HD_STRIDE + moff + x] = idx1x[x / S];
++        w += 2 * moff;
++    }
++    int total_hd = width1x * S;
++    if (total_hd > GVDP_MAX_WIDTH * 4) total_hd = GVDP_MAX_WIDTH * 4;
++    GvdpHdOverlay ov;
++    if (supported) gvdp_hd_get_overlay(&ov);
++    for (int r = 0; r < S; r++) {
++        int y = line * S + r;
++        uint32_t *dst = g_hd_frame + (size_t)y * GENESIS_HD_STRIDE;
++        const uint8_t *src = hidx + r * GENESIS_HD_STRIDE;
++        for (int x = 0; x < w; x++) dst[x] = s_cram_argb[src[x]];
++        if (moff && !margins_drawn) {
++            for (int x = 0; x < moff; x++) dst[x] = dst[w - 1 - x] = 0xFF000000u;
++            if (s_hd_margin_argb)
++                s_hd_margin_argb(s_hd_margin_argb_user, vdp, line, r, S, moff, dst, dst + w - moff);
++        }
++        if (supported) {
++            memcpy(s_hd_f_tag[y], ov.tag[r], (size_t)total_hd);
++            memcpy(s_hd_f_alpha[y], ov.alpha[r], (size_t)total_hd);
++            for (int x = 0; x < total_hd; x++) {
++                if (ov.tag[r][x] >= 2u) {
++                    s_hd_f_fg[y][x] = s_cram_argb[ov.fg_idx[r][x]];
++                    s_hd_f_bg[y][x] = s_cram_argb[ov.bg_idx[r][x]];
++                }
++            }
++        } else {
++            memset(s_hd_f_tag[y], 0, (size_t)total_hd);
++        }
++    }
++    if (line < GVDP_MAX_HEIGHT && width1x <= GVDP_MAX_WIDTH) {
++        uint32_t *s1 = s_hd_src1x + (size_t)line * (size_t)width1x;
++        if (supported) {
++            const uint8_t *src_bg = ov.has_clean_bg1x ? ov.bg1x_idx : idx1x;
++            for (int x = 0; x < width1x; x++) {
++                int hx = x * S;
++                if (ov.tag[0][hx] == 2u)
++                    s1[x] = s_cram_argb[ov.bg_idx[0][hx]];
++                else
++                    s1[x] = s_cram_argb[src_bg[x]];
++            }
++        } else {
++            for (int x = 0; x < width1x; x++) s1[x] = s_cram_argb[idx1x[x]];
++        }
++#ifdef AD_ENABLE_XBRZ
++        s_hd_f_zoom[line] = (uint8_t)((margins_drawn || (ad_mapzoom_active() && line >= 8 && line < 168)) ? 1 : 0);
++#else
++        s_hd_f_zoom[line] = (uint8_t)(margins_drawn ? 1 : 0);
++#endif
++        s_hd_f_w1x = width1x;
++        s_hd_f_moff = moff;
++        s_hd_f_any_row = 1;
++    }
++    g_hd_frame_w = w;
++    g_hd_frame_h = (line + 1) * S;
++}
++
++/* Finalize HD frame: run xBRZ 4x on non-HD base pixel art, then composite 8-bit AA HD text on top. */
++static void hd_frame_finish(int active_h)
++{
++    int S = gvdp_hd_scale();
++    if (!s_hd_f_any_row || S < 2 || s_hd_f_w1x <= 0 || active_h <= 0 || active_h > GVDP_MAX_HEIGHT)
++        return;
++    int w1x = s_hd_f_w1x;
++    int w_hd = w1x * S;
++    int moff = s_hd_f_moff;
++    int use_xbrz = 0;
++#ifdef AD_ENABLE_XBRZ
++    if (S == 4) {
++        int any_non_zoom = 0;
++        for (int line = 0; line < active_h; line++) {
++            if (!s_hd_f_zoom[line]) { any_non_zoom = 1; break; }
++        }
++        if (any_non_zoom) {
++            ad_xbrz_scale(4, s_hd_src1x, s_hd_xbrz, w1x, active_h);
++            use_xbrz = 1;
++        }
++    }
++#endif
++    for (int line = 0; line < active_h; line++) {
++        int zoom = s_hd_f_zoom[line];
++        for (int r = 0; r < S; r++) {
++            int y = line * S + r;
++            uint32_t *dst = g_hd_frame + (size_t)y * GENESIS_HD_STRIDE + moff;
++            const uint32_t *xb = use_xbrz ? (s_hd_xbrz + (size_t)y * (size_t)w_hd) : NULL;
++            const uint8_t *tag = s_hd_f_tag[y];
++            const uint8_t *alpha = s_hd_f_alpha[y];
++            const uint32_t *fg = s_hd_f_fg[y];
++            const uint32_t *bg = s_hd_f_bg[y];
++            for (int x = 0; x < w_hd; x++) {
++                uint8_t t = tag[x];
++                if (t == 0u) {
++                    if (xb && !zoom) dst[x] = xb[x];
++                } else if (t == 2u) {
++                    dst[x] = hd_blend_argb(bg[x], fg[x], alpha[x]);
++                } else if (t == 3u) {
++                    uint32_t under = (xb && !zoom) ? xb[x] : dst[x];
++                    dst[x] = hd_blend_argb(under, fg[x], alpha[x]);
++                }
++            }
++        }
++    }
++}
++
+ void machine_run_frame_ex(GenesisScanlineSink sink, void *user,
+                           const GenesisScanlineProducer *producer)
+ {
+@@ -528,6 +681,7 @@ void machine_run_frame_ex(GenesisScanlineSink sink, void *user,
+     static uint8_t  idxbuf[GVDP_MAX_WIDTH];
+     static uint32_t rowbuf[GVDP_MAX_WIDTH];
+     static GVDPRasterRow raster;
++    s_hd_f_any_row = 0;
+ 
+     for (int line = 0; line < LINES_TOTAL; line++) {
+         unsigned irq = gvdp_begin_scanline(&m->vdp, line);
+@@ -614,6 +768,10 @@ void machine_run_frame_ex(GenesisScanlineSink sink, void *user,
+                     producer->render(producer_user, &m->vdp, row, gvdp_active_width(&m->vdp),
+                                      native_row_fetch, &native, native.raster);
+                 } else {
++                    if (g_hd_frame_request && !dbl) {
++                        native_row_prepare(&native);
++                        hd_frame_row(&m->vdp, row, native.indices, native.width);
++                    }
+ #if GENESIS_FINAL_PIXEL_PIPELINE
+                     if(pixels && pixels->indexed) {
+                         native_row_prepare(&native);
+@@ -627,6 +785,8 @@ void machine_run_frame_ex(GenesisScanlineSink sink, void *user,
+                     sink(user,row,argb,native.width);
+                 }
+             }
++            if (line == active_h - 1 && g_hd_frame_request && !dbl)
++                hd_frame_finish(active_h);
+         }
+ 
+         /* IRQ4 follows the completed active scanline. Its palette/plane
+diff --git a/runner/video/genesis_machine.h b/runner/video/genesis_machine.h
+index 117cb28..46d4558 100644
+--- a/runner/video/genesis_machine.h
++++ b/runner/video/genesis_machine.h
+@@ -85,4 +85,24 @@ void machine_run_frame(GenesisScanlineSink sink, void *user);
+ void machine_run_frame_ex(GenesisScanlineSink sink, void *user,
+                           const GenesisScanlineProducer *producer);
+ 
++/* High-resolution frame (end of genesis_vdp.c): filled during machine_run_frame*
++ * while g_hd_frame_request is set and an HD scale is active. ARGB8888,
++ * g_hd_frame_w x g_hd_frame_h valid pixels, stride GENESIS_HD_STRIDE. Rows the
++ * HD renderer does not support are the 1x row pixel-repeated. With side margins
++ * (gvdp_hd_set_margin) the frame is wider by the margin on each side; margins
++ * no hook drew are black. Presentation only. */
++#define GENESIS_HD_STRIDE 1664     /* (320 + 2 * GVDP_HD_MAX_MARGIN) * 4 */
++#define GENESIS_HD_ROWS   960
++extern uint32_t g_hd_frame[GENESIS_HD_STRIDE * GENESIS_HD_ROWS];
++extern int g_hd_frame_w, g_hd_frame_h, g_hd_frame_request;
++
++/* Side margins of the HD frame in colour: on every HD row whose margins the
++ * VDP margin hook (gvdp_hd_set_margin_hook) did not draw, the hook may write
++ * ARGB8888 pixels straight into the frame: `px` pixels at `left` and at
++ * `right` (black on entry). `line` is the screen line, `sub` the HD row within
++ * it (0..scale-1). For art that is not made of the game's palette. */
++typedef void (*GenesisHdMarginArgbHook)(void *user, const GVDP *v, int line, int sub, int scale,
++                                        int px, uint32_t *left, uint32_t *right);
++void genesis_hd_set_margin_argb_hook(GenesisHdMarginArgbHook hook, void *user);
++
+ #endif /* GENESIS_MACHINE_H */
+diff --git a/runner/video/genesis_vdp.c b/runner/video/genesis_vdp.c
+index fcb7b0e..ba54d03 100644
+--- a/runner/video/genesis_vdp.c
++++ b/runner/video/genesis_vdp.c
+@@ -31,6 +31,8 @@ static inline void gvdp_hd_emit(unsigned layer,unsigned x,unsigned count,uint32_
+ #define gvdp_hd_ineligible() ((void)0)
+ #define gvdp_hd_end_row() ((void)0)
+ #endif
++#include <stdio.h>
++#include <stdlib.h>
+ #ifndef GENESIS_BATCHED_PLANES
+ #define GENESIS_BATCHED_PLANES 0
+ #endif
+@@ -385,7 +387,10 @@ void gvdp_write_data(GVDP *v, uint16_t value)
+         case CODE_VRAM_WRITE:  vram_write_word(v, v->address, value); break;
+         case CODE_CRAM_WRITE:  cram_write(v, v->address, value);      break;
+         case CODE_VSRAM_WRITE: vsram_write(v, v->address, value);     break;
+-        default:               vram_write_word(v, v->address, value); break;
++        /* Read codes (VRAM/CRAM/VSRAM read) store nothing; only the address
++         * advances (as Genesis Plus GX). Storing them corrupted tiles in a
++         * game that sets a read code after a DMA and then writes a stray word. */
++        default:                                                      break;
+     }
+     v->address = (uint16_t)(v->address + REG_AUTOINC(v));
+ }
+@@ -1347,3 +1352,1546 @@ int gvdp_render_scanline(GVDP *v, int line, uint8_t *out)
+     }
+     gvdp_hd_end_row();return total;
+ }
++
++/*
++ * High-resolution presentation layer (HD tile packs).
++ *
++ * Renders each raster line a second time at an integer scale S (2 or 4) into
++ * S output rows of (screen width x S) palette indices. Every 8x8 tile is looked
++ * up in an HD tile pack; a hit supplies a redrawn tile of (8*t)^2 texels
++ * (t = 1, 2, 4 or 8), a miss samples the original VRAM pattern (pixel-doubled).
++ *
++ * HD texels are 4-bit palette indices, exactly like VRAM patterns, so palette
++ * line, CRAM fades, priority, transparency and shadow/highlight keep working:
++ * the composition is the same as the 1x renderer, done per sub-pixel.
++ *
++ * Pack entries come in two kinds:
++ *   full  — key = the 32 pattern bytes; texel = palette index 0..15.
++ *   shape — key = 8 bytes of 1bpp mask of a TWO-COLOUR tile (bit set where the
++ *           pixel has the higher of the two nibbles); texel 0/1 selects the
++ *           lower/higher nibble. Used for font glyphs, which games draw in
++ *           varying ink/background colours.
++ *   cell  — like shape, but the key is the 16x16 glyph cell the tile belongs
++ *           to: the masks of four consecutive VRAM tiles (TL, TR, BL, BR, with
++ *           one colour pair) plus the tile's quarter 0..3 (33 bytes). Proportional
++ *           text cuts letters at tile edges, so an 8x8 piece alone does not say
++ *           which letters it came from; the cell does. Tried before shape.
++ *
++ * Presentation only: no guest-visible state is read back or changed (sprite
++ * overflow/collision flags stay with the 1x evaluation). Unsupported modes
++ * (interlace 2, widescreen canvases, host sprite/tile extensions) return 0 so
++ * the caller can pixel-double the 1x row instead.
++ *
++ * Pack file (little endian):
++ *   "GHDPACK1", u32 count, then per entry:
++ *   u8 kind (0 full, 1 shape, 2 cell), u8 scale t, u16 0, key (32, 8 or 33 bytes),
++ *   texels row-major: full = (8t)^2 bytes (index 0..15), shape/cell = (8t)^2 bits
++ *   (MSB first).
++ */
++
++#define GVDP_HD_MAX_SCALE 4
++#define GVDP_HD_MAXW      (320 * GVDP_HD_MAX_SCALE)
++
++typedef struct HdEntry {
++    uint8_t kind, scale;
++    uint16_t aux;
++    uint8_t key[33];
++    const uint8_t *texels;
++} HdEntry;
++
++static HdEntry  *s_hd_entries;
++static unsigned  s_hd_count;
++static uint8_t  *s_hd_blob;
++static int32_t  *s_hd_table;          /* open addressing: entry index or -1 */
++static unsigned  s_hd_mask;
++static int       s_hd_scale;
++
++static unsigned hd_key_len(unsigned kind)
++{
++    return kind == 0 ? 32u : (kind == 1 || kind == 3 || kind == 5 || kind == 7) ? 8u : 33u;
++}
++
++/* Per-VRAM-tile resolution cache, revalidated once per rendered line. The
++ * pattern copy covers the tile and its three neighbours on each side (the
++ * possible 16x16 cell groups of kind 2). */
++#define HD_CTX 3
++typedef struct HdTileCache {
++    uint8_t pattern[32 * (2 * HD_CTX + 1)];
++    const HdEntry *entry;
++    uint8_t lo, hi, valid;
++    int16_t base;                     /* first tile of the resolved 16x16 cell, -1 */
++    int8_t  tok8;                     /* -1 = none, 0..63 = digit, 64 = MARKER */
++    uint8_t tok8_fg, tok8_bg;
++    int8_t  tok16;                    /* -1 = none, 0..63 = digit, 64 = MARKER */
++    uint8_t tok16_q, tok16_fg, tok16_bg;
++    uint32_t stamp;
++} HdTileCache;
++static HdTileCache s_hd_cache[2048];
++static uint32_t    s_hd_stamp = 1;
++
++static uint64_t hd_hash(unsigned kind, const uint8_t *key, unsigned len)
++{
++    uint64_t h = 1469598103934665603ULL ^ kind;
++    for (unsigned i = 0; i < len; i++) { h ^= key[i]; h *= 1099511628211ULL; }
++    return h;
++}
++
++static const HdEntry *hd_find(unsigned kind, const uint8_t *key)
++{
++    if (!s_hd_table) return NULL;
++    unsigned len = hd_key_len(kind);
++    unsigned i = (unsigned)hd_hash(kind, key, len) & s_hd_mask;
++    for (;;) {
++        int32_t k = s_hd_table[i];
++        if (k < 0) return NULL;
++        const HdEntry *e = &s_hd_entries[k];
++        if (e->kind == kind && !memcmp(e->key, key, len)) return e;
++        i = (i + 1) & s_hd_mask;
++    }
++}
++
++void gvdp_hd_unload(void)
++{
++    free(s_hd_entries); free(s_hd_blob); free(s_hd_table);
++    s_hd_entries = NULL; s_hd_blob = NULL; s_hd_table = NULL;
++    s_hd_count = 0; s_hd_mask = 0;
++    memset(s_hd_cache, 0, sizeof s_hd_cache);
++}
++
++int gvdp_hd_load_pack(const char *path)
++{
++    gvdp_hd_unload();
++    FILE *f = fopen(path, "rb");
++    if (!f) return -1;
++    fseek(f, 0, SEEK_END);
++    long size = ftell(f);
++    fseek(f, 0, SEEK_SET);
++    uint8_t *blob = size > 12 ? (uint8_t *)malloc((size_t)size) : NULL;
++    if (!blob || fread(blob, 1, (size_t)size, f) != (size_t)size || memcmp(blob, "GHDPACK1", 8)) {
++        fclose(f); free(blob); return -1;
++    }
++    fclose(f);
++    unsigned count = (unsigned)blob[8] | (unsigned)blob[9] << 8 |
++                     (unsigned)blob[10] << 16 | (unsigned)blob[11] << 24;
++    HdEntry *entries = (HdEntry *)calloc(count ? count : 1, sizeof *entries);
++    unsigned cap = 16;
++    while (cap < count * 2u) cap <<= 1;
++    int32_t *table = (int32_t *)malloc(cap * sizeof *table);
++    if (!entries || !table) { free(blob); free(entries); free(table); return -1; }
++    memset(table, 0xFF, cap * sizeof *table);
++    s_hd_entries = entries; s_hd_blob = blob; s_hd_table = table; s_hd_mask = cap - 1;
++    long pos = 12;
++    unsigned n = 0;
++    for (unsigned k = 0; k < count; k++) {
++        if (pos + 4 > size) break;
++        unsigned kind = blob[pos], t = blob[pos + 1];
++        uint16_t aux = (uint16_t)(blob[pos + 2] | ((unsigned)blob[pos + 3] << 8));
++        unsigned klen = hd_key_len(kind), side = 8u * t;
++        long tbytes = (kind == 5 || kind == 6) ? 0L :
++                      (kind == 1 || kind == 2) ? (long)(side * side / 8u) : (long)(side * side);
++        int valid_t = (kind == 5 || kind == 6) ? (t == 0) : (t == 1 || t == 2 || t == 4 || t == 8);
++        if (kind > 7 || !valid_t || pos + 4 + (long)klen + tbytes > size) break;
++        HdEntry *e = &entries[n];
++        e->kind = (uint8_t)kind; e->scale = (uint8_t)t; e->aux = aux;
++        memcpy(e->key, blob + pos + 4, klen);
++        e->texels = blob + pos + 4 + klen;
++        pos += 4 + (long)klen + tbytes;
++        if (hd_find(kind, e->key)) continue;           /* first entry wins */
++        unsigned i = (unsigned)hd_hash(kind, e->key, klen) & s_hd_mask;
++        while (table[i] >= 0) i = (i + 1) & s_hd_mask;
++        table[i] = (int32_t)n++;
++    }
++    s_hd_count = n;
++    memset(s_hd_cache, 0, sizeof s_hd_cache);
++    return (int)n;
++}
++
++void gvdp_hd_set_scale(int scale)
++{
++    s_hd_scale = (scale == 2 || scale == 4) ? scale : 0;
++}
++int gvdp_hd_scale(void) { return s_hd_scale; }
++unsigned gvdp_hd_tile_count(void) { return s_hd_count; }
++
++/* Bit counts for the HD tile matching; MSVC has no __builtin_popcount/ctz/clz. Arguments are
++ * never 0 where ctz/clz are used (callers checked popcount == 2 first). */
++#if defined(_MSC_VER) && !defined(__clang__)
++#include <intrin.h>
++static int hd_popcount(unsigned v)
++{
++    v = v - ((v >> 1) & 0x55555555u);
++    v = (v & 0x33333333u) + ((v >> 2) & 0x33333333u);
++    return (int)((((v + (v >> 4)) & 0x0F0F0F0Fu) * 0x01010101u) >> 24);
++}
++static int hd_ctz(unsigned v) { unsigned long i; _BitScanForward(&i, v); return (int)i; }
++static int hd_clz(unsigned v) { unsigned long i; _BitScanReverse(&i, v); return 31 - (int)i; }
++#else
++#define hd_popcount(v) __builtin_popcount(v)
++#define hd_ctz(v)      __builtin_ctz(v)
++#define hd_clz(v)      __builtin_clz(v)
++#endif
++
++/* Colours of an 8x8 pattern as a 16-bit set. */
++static unsigned hd_colours(const uint8_t *p)
++{
++    unsigned seen = 0;
++    for (unsigned i = 0; i < 32; i++) seen |= (1u << (p[i] >> 4)) | (1u << (p[i] & 15));
++    return seen;
++}
++
++/* 1bpp mask (bit set where the nibble is `hi`). */
++static void hd_mask(const uint8_t *p, unsigned hi, uint8_t *mask)
++{
++    for (unsigned y = 0; y < 8; y++) {
++        unsigned m = 0;
++        for (unsigned x = 0; x < 8; x++) {
++            unsigned b = p[y * 4 + (x >> 1)];
++            unsigned nib = (x & 1) ? (b & 15) : (b >> 4);
++            if (nib == hi) m |= 0x80u >> x;
++        }
++        mask[y] = (uint8_t)m;
++    }
++}
++
++/* Resolve VRAM tile `ti` to its HD entry (or NULL); fills lo/hi for shapes. */
++static const HdTileCache *hd_resolve(const GVDP *v, unsigned ti)
++{
++    ti &= 2047u;
++    HdTileCache *c = &s_hd_cache[ti];
++    if (c->stamp == s_hd_stamp) return c;
++    c->stamp = s_hd_stamp;
++    unsigned first = ti >= HD_CTX ? ti - HD_CTX : 0;
++    unsigned last = ti + HD_CTX <= 2047u ? ti + HD_CTX : 2047u;
++    const uint8_t *p = &v->vram[first * 32u];
++    size_t bytes = (size_t)(last - first + 1) * 32u;
++    if (c->valid && !memcmp(c->pattern, p, bytes)) return c;
++    memcpy(c->pattern, p, bytes);
++    c->valid = 1;
++    c->base = -1;
++    c->tok8 = -1;
++    c->tok16 = -1;
++    const uint8_t *own = &v->vram[ti * 32u];
++    c->entry = hd_find(0, own);
++    if (c->entry) return c;
++    unsigned seen = hd_colours(own);
++    if (hd_popcount(seen) > 2) return c;
++    /* Glyph cell: four consecutive tiles TL TR BL BR with one colour pair. A nearly blank
++     * tile can also complete a wrong group (e.g. the one-pixel foot of an "l" spilling into
++     * the next quarter matches some other text's cell as quarter 0), so the alignment of an
++     * already resolved neighbour in the same group is tried first. */
++    unsigned order[5] = { 0, 1, 2, 3, 4 }, n_order = 4;
++    for (int k = -3; k <= 3; k++) {
++        if (!k || (int)ti + k < 0 || (int)ti + k > 2047) continue;
++        const HdTileCache *nb = &s_hd_cache[(int)ti + k];
++        if (nb->valid && nb->base >= 0 && (unsigned)nb->base <= ti && (unsigned)nb->base + 3u >= ti) {
++            order[0] = ti - (unsigned)nb->base;
++            for (unsigned q = 0, i = 1; q < 4; q++) if (q != order[0]) order[i++] = q;
++            break;
++        }
++    }
++    for (unsigned oi = 0; oi < n_order; oi++) {
++        unsigned q = order[oi];
++        if (ti < q || ti - q + 3 > 2047u) continue;
++        unsigned base = ti - q, all = 0;
++        for (unsigned k = 0; k < 4; k++) all |= hd_colours(&v->vram[(base + k) * 32u]);
++        if (hd_popcount(all) != 2) continue;
++        unsigned lo = (unsigned)hd_ctz(all), hi = 31u - (unsigned)hd_clz(all);
++        uint8_t key[33];
++        for (unsigned k = 0; k < 4; k++) hd_mask(&v->vram[(base + k) * 32u], hi, key + k * 8);
++        key[32] = 0;
++        const HdEntry *t16 = hd_find(6, key);
++        if (t16) {
++            int inv = (t16->aux >> 7) & 1;
++            c->tok16 = (int8_t)(t16->aux & 0x7Fu);
++            c->tok16_q = (uint8_t)q;
++            c->tok16_fg = (uint8_t)(inv ? lo : hi);
++            c->tok16_bg = (uint8_t)(inv ? hi : lo);
++            c->base = (int16_t)base;
++            return c;
++        }
++        key[32] = (uint8_t)q;
++        const HdEntry *e = hd_find(4, key);
++        if (!e) e = hd_find(2, key);
++        if (e) { c->entry = e; c->lo = (uint8_t)lo; c->hi = (uint8_t)hi; c->base = (int16_t)base; return c; }
++    }
++    /* Two-colour tile → token symbol (kind 5) or shape lookup (kind 3 preferred over kind 1). */
++    if (hd_popcount(seen) != 2) return c;
++    unsigned lo = (unsigned)hd_ctz(seen), hi = 31u - (unsigned)hd_clz(seen);
++    uint8_t mask[8];
++    hd_mask(own, hi, mask);
++    const HdEntry *t8 = hd_find(5, mask);
++    if (t8) {
++        int inv = (t8->aux >> 7) & 1;
++        c->tok8 = (int8_t)(t8->aux & 0x7Fu);
++        c->tok8_fg = (uint8_t)(inv ? lo : hi);
++        c->tok8_bg = (uint8_t)(inv ? hi : lo);
++        return c;
++    }
++    c->entry = hd_find(3, mask);
++    if (!c->entry) c->entry = hd_find(1, mask);
++    c->lo = (uint8_t)lo; c->hi = (uint8_t)hi;
++    return c;
++}
++
++static inline uint8_t hd_alpha_e(const HdEntry *e, unsigned u, unsigned w, unsigned S)
++{
++    unsigned t = e->scale, side = 8u * t;
++    unsigned tu = u * t / S, tw = w * t / S;
++    return e->texels[tw * side + tu];
++}
++
++/* Nibble of tile `ti` at HD coordinate (u, w) in 0..8S-1 (already flipped). */
++static inline unsigned hd_texel_e(const GVDP *v, const HdEntry *e, unsigned lo, unsigned hi,
++                                  unsigned ti, unsigned u, unsigned w, unsigned S)
++{
++    if (e) {
++        unsigned t = e->scale, side = 8u * t;
++        unsigned tu = u * t / S, tw = w * t / S;
++        unsigned i = tw * side + tu;
++        if (e->kind >= 3u) return (e->texels[i] >= 128u) ? hi : lo;
++        if (e->kind) return ((e->texels[i >> 3] >> (7u - (i & 7u))) & 1u) ? hi : lo;
++        return e->texels[i] & 15u;
++    }
++    unsigned x = u / S, y = w / S;
++    uint8_t b = v->vram[(uint16_t)((ti & 2047u) * 32u + y * 4u + (x >> 1))];
++    return (x & 1) ? (b & 15u) : (b >> 4);
++}
++static inline unsigned hd_texel(const GVDP *v, const HdTileCache *c, unsigned ti,
++                                unsigned u, unsigned w, unsigned S)
++{
++    return hd_texel_e(v, c->entry, c->lo, c->hi, ti, u, w, S);
++}
++
++/* Sprite tiles by screen position, rebuilt once per frame. Games that draw
++ * text into sprites (menus) place a 16x16 glyph cell across tiles that are not
++ * consecutive in VRAM, and across sprite edges; the cell is found from the
++ * tiles at the neighbouring screen positions instead. */
++#define HD_SPOS_SLOTS 4096u
++typedef struct HdSpritePos {
++    int16_t x, y;
++    uint16_t ti;
++    uint8_t used, done, lo, hi;
++    const HdEntry *entry;
++} HdSpritePos;
++static HdSpritePos s_hd_spos[HD_SPOS_SLOTS];
++static int s_hd_spos_line = 1 << 30;
++#define HD_SREF_CAP 96u
++static HdEntry s_hd_sref_ent[HD_SREF_CAP];
++static uint8_t s_hd_sref_tex[HD_SREF_CAP][1024];
++static unsigned s_hd_sref_n;
++
++static unsigned hd_spos_hash(int x, int y)
++{
++    unsigned k = ((unsigned)(x + 512) & 1023u) | (((unsigned)(y + 512) & 1023u) << 10);
++    return (k * 2654435761u) >> 20 & (HD_SPOS_SLOTS - 1u);
++}
++
++static HdSpritePos *hd_spos_find(int x, int y)
++{
++    for (unsigned i = hd_spos_hash(x, y), n = 0; n < HD_SPOS_SLOTS; i = (i + 1) & (HD_SPOS_SLOTS - 1u), n++) {
++        HdSpritePos *p = &s_hd_spos[i];
++        if (!p->used) return NULL;
++        if (p->x == x && p->y == y) return p;
++    }
++    return NULL;
++}
++
++static int hd_tile_is_blank_bg(const GVDP *v, unsigned ti, uint8_t bg);
++
++static void hd_spos_build(const GVDP *v)
++{
++    memset(s_hd_spos, 0, sizeof s_hd_spos);
++    uint16_t sat = (uint16_t)((REG_SPRITE_NT(v) & 0x7F) << 9);
++    int link = 0, max_sprites = MODE4_H40(v) ? 80 : 64;
++    for (int n = 0; n < max_sprites; n++) {
++        uint16_t e = (uint16_t)(sat + link * 8);
++        int y = (vram_read_word(v, e) & 0x3FF) - 128;
++        uint8_t sz = v->vram[(uint16_t)(e + 2)];
++        int hsz = ((sz >> 2) & 3) + 1, vsz = (sz & 3) + 1;
++        uint16_t attr = vram_read_word(v, (uint16_t)(e + 4));
++        int x = (vram_read_word(v, (uint16_t)(e + 6)) & 0x1FF) - 128;
++        if (!(attr & 0x1800)) {                          /* unflipped sprites only */
++            for (int cx = 0; cx < hsz; cx++)
++                for (int cy = 0; cy < vsz; cy++) {
++                    int px = x + 8 * cx, py = y + 8 * cy;
++                    if (hd_spos_find(px, py)) continue;  /* earlier sprite is on top */
++                    unsigned i = hd_spos_hash(px, py);
++                    while (s_hd_spos[i].used) i = (i + 1) & (HD_SPOS_SLOTS - 1u);
++                    HdSpritePos *p = &s_hd_spos[i];
++                    p->x = (int16_t)px; p->y = (int16_t)py; p->used = 1;
++                    p->ti = (uint16_t)((attr + cx * vsz + cy) & 0x7FF);
++                }
++        }
++        int next = v->vram[(uint16_t)(e + 3)] & 0x7F;
++        if (next == 0) break;
++        link = next;
++    }
++    /* Resolve 8x8 tokenized strips (4-byte tok8==64 AND 2-byte short-label tok8==65) drawn via Sprites. */
++    s_hd_sref_n = 0;
++    if (s_hd_table) {
++        for (unsigned i = 0; i < HD_SPOS_SLOTS; i++) {
++            HdSpritePos *p0 = &s_hd_spos[i];
++            if (!p0->used || p0->done) continue;
++            const HdTileCache *c0 = hd_resolve(v, p0->ti);
++            if (c0->tok8 == 64) {
++                HdSpritePos *p1 = hd_spos_find(p0->x + 8, p0->y);
++                HdSpritePos *p2 = hd_spos_find(p0->x + 16, p0->y);
++                HdSpritePos *p3 = hd_spos_find(p0->x + 24, p0->y);
++                if (!p1 || !p2 || !p3) continue;
++                const HdTileCache *c1 = hd_resolve(v, p1->ti);
++                const HdTileCache *c2 = hd_resolve(v, p2->ti);
++                const HdTileCache *c3 = hd_resolve(v, p3->ti);
++                if (c1->tok8 < 0 || c1->tok8 >= 64 || c2->tok8 < 0 || c2->tok8 >= 64 ||
++                    c3->tok8 < 0 || c3->tok8 >= 64) continue;
++                unsigned id = ((unsigned)c1->tok8 << 6) | (unsigned)c2->tok8;
++                unsigned chk = (id * 17u + 29u) & 63u;
++                if ((unsigned)c3->tok8 != chk) continue;
++                for (int k = 0; k < 16; k++) {
++                    HdSpritePos *pk = (k == 0) ? p0 : hd_spos_find(p0->x + 8 * k, p0->y);
++                    if (!pk) break;
++                    if (k >= 4 && hd_popcount(hd_colours(&v->vram[pk->ti * 32u])) > 1) break;
++                    uint8_t skey[8] = { 'S', 0, (uint8_t)(id & 0xFFu), (uint8_t)(id >> 8), (uint8_t)k, 0, 0, 0 };
++                    const HdEntry *se = hd_find(7, skey);
++                    if (!se) break;
++                    pk->entry = se;
++                    pk->hi = c0->tok8_fg;
++                    pk->lo = c0->tok8_bg;
++                    pk->done = 1;
++                    pk->used = 2;
++                }
++            } else if (c0->tok8 == 65) {
++                HdSpritePos *p1 = hd_spos_find(p0->x + 8, p0->y);
++                if (!p1) continue;
++                const HdTileCache *c1 = hd_resolve(v, p1->ti);
++                if (c1->tok8 < 0 || c1->tok8 >= 64) continue;
++                unsigned sid = (unsigned)c1->tok8;
++                for (int k = 0; k < 4; k++) {
++                    HdSpritePos *pk = (k == 0) ? p0 : hd_spos_find(p0->x + 8 * k, p0->y);
++                    if (!pk) break;
++                    if (k >= 2 && hd_popcount(hd_colours(&v->vram[pk->ti * 32u])) > 1) break;
++                    uint8_t skey[8] = { 'S', 3, (uint8_t)sid, 0, (uint8_t)k, 0, 0, 0 };
++                    const HdEntry *se = hd_find(7, skey);
++                    if (!se) break;
++                    pk->entry = se;
++                    pk->hi = c0->tok8_fg;
++                    pk->lo = c0->tok8_bg;
++                    pk->done = 1;
++                    pk->used = 2;
++                }
++            }
++        }
++        /* Sprite 8x8 proportional reflow for contiguous ASCII/digit sprite runs (e.g. 30, 34, 15, 10). */
++        for (unsigned i = 0; i < HD_SPOS_SLOTS; i++) {
++            HdSpritePos *p0 = &s_hd_spos[i];
++            if (!p0->used || p0->done) continue;
++            const HdTileCache *c0 = hd_resolve(v, p0->ti);
++            if (!c0->entry || c0->entry->kind != 3u || !(c0->entry->aux & 0x8000u)) continue;
++            /* Start only at the leftmost glyph tile of a contiguous horizontal run. */
++            HdSpritePos *pl = hd_spos_find(p0->x - 8, p0->y);
++            if (pl && !pl->done) {
++                const HdTileCache *cl = hd_resolve(v, pl->ti);
++                if (cl->entry && cl->entry->kind == 3u && (cl->entry->aux & 0x8000u)) continue;
++            }
++            unsigned inv0 = (c0->entry->aux >> 14) & 1u;
++            uint8_t fg = inv0 ? c0->lo : c0->hi;
++            uint8_t bg = inv0 ? c0->hi : c0->lo;
++            unsigned cls0 = (c0->entry->aux >> 12) & 3u;
++            /* For numeric popup cells (e.g. [blank][1][5] under '戰力'), absorb up to 2 leading
++             * same-bg blank sprite tiles so the number aligns flush-left with its column header! */
++            HdSpritePos *lead[2];
++            int n_lead = 0;
++            if (cls0 == 1u) {
++                for (int b = 1; b <= 2; b++) {
++                    HdSpritePos *pb = hd_spos_find(p0->x - 8 * b, p0->y);
++                    if (!pb || pb->done) break;
++                    if (!hd_tile_is_blank_bg(v, pb->ti, bg)) break;
++                    lead[n_lead++] = pb;
++                }
++            }
++            HdSpritePos *sp_list[12];
++            const HdEntry *g_ent[12];
++            uint8_t g_inv[12];
++            int n_tiles = 0, n_glyphs = 0;
++            for (int b = n_lead - 1; b >= 0; b--) {
++                sp_list[n_tiles++] = lead[b];
++            }
++            for (int k = 0; k < 12 && n_tiles < 12; k++) {
++                HdSpritePos *pk = (k == 0) ? p0 : hd_spos_find(p0->x + 8 * k, p0->y);
++                if (!pk || pk->done) break;
++                const HdTileCache *ck = hd_resolve(v, pk->ti);
++                if (!ck->entry || ck->entry->kind != 3u || !(ck->entry->aux & 0x8000u)) break;
++                unsigned invk = (ck->entry->aux >> 14) & 1u;
++                uint8_t fgk = invk ? ck->lo : ck->hi;
++                uint8_t bgk = invk ? ck->hi : ck->lo;
++                if (fgk != fg || bgk != bg) break;
++                sp_list[n_tiles++] = pk;
++                g_ent[n_glyphs] = ck->entry;
++                g_inv[n_glyphs] = (uint8_t)invk;
++                n_glyphs++;
++            }
++            if (n_tiles < 2 || n_glyphs < 1 || s_hd_sref_n + (unsigned)n_tiles > HD_SREF_CAP) continue;
++            int tot_w = 0;
++            for (int k = 0; k < n_glyphs; k++) tot_w += (int)((g_ent[k]->aux >> 6) & 63u);
++            int box_w = n_tiles * 32;
++            if (tot_w > box_w) continue;
++            int pen = (cls0 == 1u || cls0 == 2u) ? 2 : ((box_w - tot_w) / 2);
++            if (pen < 0) pen = 0;
++            unsigned base_slot = s_hd_sref_n;
++            s_hd_sref_n += (unsigned)n_tiles;
++            for (int k = 0; k < n_tiles; k++) {
++                memset(s_hd_sref_tex[base_slot + (unsigned)k], 0, 1024);
++                s_hd_sref_ent[base_slot + (unsigned)k].kind = 7;
++                s_hd_sref_ent[base_slot + (unsigned)k].scale = 4;
++                s_hd_sref_ent[base_slot + (unsigned)k].aux = 0;
++                s_hd_sref_ent[base_slot + (unsigned)k].texels = s_hd_sref_tex[base_slot + (unsigned)k];
++                sp_list[k]->entry = &s_hd_sref_ent[base_slot + (unsigned)k];
++                sp_list[k]->hi = fg;
++                sp_list[k]->lo = bg;
++                sp_list[k]->done = 1;
++                sp_list[k]->used = 2;
++            }
++            int p = pen;
++            for (int k = 0; k < n_glyphs; k++) {
++                const HdEntry *ge = g_ent[k];
++                unsigned adv = (ge->aux >> 6) & 63u;
++                unsigned x0 = ge->aux & 63u;
++                uint8_t inv = g_inv[k];
++                for (unsigned y = 0; y < 32u; y++) {
++                    const uint8_t *sr = ge->texels + y * 32u;
++                    for (unsigned gx = 0; gx < adv && x0 + gx < 32u; gx++) {
++                        int dx = p + (int)gx;
++                        if (dx >= 0 && dx < box_w) {
++                            uint8_t a = sr[x0 + gx];
++                            if (inv) a = (uint8_t)(255u - a);
++                            uint8_t *dp = &s_hd_sref_tex[base_slot + (unsigned)(dx >> 5)][y * 32u + (unsigned)(dx & 31)];
++                            if (a > *dp) *dp = a;
++                        }
++                    }
++                }
++                p += (int)adv;
++            }
++        }
++    }
++}
++
++/* Glyph cell of the sprite tile at screen (x, y): the 2x2 group around it, by
++ * screen position. Returns 1 and sets p->entry/lo/hi on a hit. */
++static int hd_spos_cell(const GVDP *v, HdSpritePos *p)
++{
++    if (hd_popcount(hd_colours(&v->vram[p->ti * 32u])) > 2) return 0;
++    for (unsigned q = 0; q < 4; q++) {
++        int tx = p->x - 8 * (int)(q & 1), ty = p->y - 8 * (int)(q >> 1);
++        const uint8_t *pat[4];
++        unsigned all = 0, k;
++        for (k = 0; k < 4; k++) {
++            const HdSpritePos *g = hd_spos_find(tx + 8 * (int)(k & 1), ty + 8 * (int)(k >> 1));
++            if (!g) break;
++            pat[k] = &v->vram[g->ti * 32u];
++            all |= hd_colours(pat[k]);
++        }
++        if (k < 4 || hd_popcount(all) != 2) continue;
++        unsigned lo = (unsigned)hd_ctz(all), hi = 31u - (unsigned)hd_clz(all);
++        uint8_t key[33];
++        for (k = 0; k < 4; k++) hd_mask(pat[k], hi, key + k * 8);
++        key[32] = (uint8_t)q;
++        const HdEntry *e = hd_find(4, key);
++        if (!e) e = hd_find(2, key);
++        if (e) { p->entry = e; p->lo = (uint8_t)lo; p->hi = (uint8_t)hi; return 1; }
++    }
++    return 0;
++}
++
++/* Per-layer HD hit & 8-bit AA text buffers (for xBRZ 4x + smooth AA compositing). */
++static uint8_t s_hd_atag[GVDP_HD_MAX_SCALE][GVDP_HD_MAXW];
++static uint8_t s_hd_aalpha[GVDP_HD_MAX_SCALE][GVDP_HD_MAXW];
++static uint8_t s_hd_afg[GVDP_HD_MAX_SCALE][GVDP_HD_MAXW];
++static uint8_t s_hd_abg[GVDP_HD_MAX_SCALE][GVDP_HD_MAXW];
++
++static uint8_t s_hd_btag[GVDP_HD_MAX_SCALE][GVDP_HD_MAXW];
++static uint8_t s_hd_balpha[GVDP_HD_MAX_SCALE][GVDP_HD_MAXW];
++static uint8_t s_hd_bfg[GVDP_HD_MAX_SCALE][GVDP_HD_MAXW];
++static uint8_t s_hd_bbg[GVDP_HD_MAX_SCALE][GVDP_HD_MAXW];
++
++static uint8_t s_hd_stag[GVDP_HD_MAX_SCALE][GVDP_HD_MAXW];
++static uint8_t s_hd_salpha[GVDP_HD_MAX_SCALE][GVDP_HD_MAXW];
++static uint8_t s_hd_sfg[GVDP_HD_MAX_SCALE][GVDP_HD_MAXW];
++static uint8_t s_hd_sbg[GVDP_HD_MAX_SCALE][GVDP_HD_MAXW];
++static uint8_t s_hd_spri[GVDP_HD_MAX_SCALE][GVDP_HD_MAXW];
++
++static uint8_t s_hd_otag[GVDP_HD_MAX_SCALE][GVDP_HD_MAXW];
++static uint8_t s_hd_oalpha[GVDP_HD_MAX_SCALE][GVDP_HD_MAXW];
++static uint8_t s_hd_ofg[GVDP_HD_MAX_SCALE][GVDP_HD_MAXW];
++static uint8_t s_hd_obg[GVDP_HD_MAX_SCALE][GVDP_HD_MAXW];
++static uint8_t s_hd_bg1x[GVDP_MAX_WIDTH];
++static int     s_hd_has_clean_bg1x;
++
++void gvdp_hd_get_overlay(GvdpHdOverlay *out)
++{
++    for (unsigned r = 0; r < 4; r++) {
++        out->tag[r] = s_hd_otag[r];
++        out->alpha[r] = s_hd_oalpha[r];
++        out->fg_idx[r] = s_hd_ofg[r];
++        out->bg_idx[r] = s_hd_obg[r];
++    }
++    out->bg1x_idx = s_hd_bg1x;
++    out->has_clean_bg1x = s_hd_has_clean_bg1x;
++}
++
++typedef struct HdStripCell {
++    const HdEntry *entry;
++    uint8_t fg, bg, pal_attr;
++} HdStripCell;
++
++typedef struct HdStripRowCache {
++    HdStripCell strip[128];
++    uint8_t     reflow_alpha[4][128 * 32];
++    uint8_t     reflow_active[128];
++    uint8_t     reflow_fg[128];
++    uint8_t     reflow_bg[128];
++    uint8_t     reflow_attr[128];
++    uint32_t    frame_id;
++    uint16_t    row_base;
++    int         wt;
++    int         fy;
++    int         has_reflow;
++} HdStripRowCache;
++
++static HdStripRowCache s_hd_scache[2];
++static uint32_t        s_hd_frame_id;
++
++static int hd_tile_is_blank_bg(const GVDP *v, unsigned ti, uint8_t bg)
++{
++    unsigned cols = hd_colours(&v->vram[(ti & 2047u) * 32u]);
++    if (hd_popcount(cols) > 1) return 0;
++    if (cols == 0) return bg == 0;
++    return ((unsigned)hd_ctz(cols)) == (unsigned)bg;
++}
++
++static void hd_battle_center_strip(HdStripRowCache *sc, int fy, int src_tx, int n_src, int box_l, int box_r)
++{
++    const HdEntry *ents[8];
++    if (n_src <= 0 || n_src > 8) return;
++    for (int k = 0; k < n_src; k++) {
++        ents[k] = sc->strip[src_tx + k].entry;
++        if (!ents[k]) return;
++    }
++    int min_x = n_src * 32, max_x = -1;
++    for (int k = 0; k < n_src; k++) {
++        const uint8_t *tex = ents[k]->texels;
++        for (int y = 0; y < 32; y++) {
++            const uint8_t *r = tex + y * 32;
++            for (int x = 0; x < 32; x++) {
++                if (r[x] > 16u) {
++                    int gx = k * 32 + x;
++                    if (gx < min_x) min_x = gx;
++                    if (gx > max_x) max_x = gx;
++                }
++            }
++        }
++    }
++    if (max_x < min_x) return;
++    int ink_w = max_x - min_x + 1;
++    int box_w = (box_r - box_l + 1) * 32;
++    int pen = (box_w - ink_w) / 2;
++    if (pen < 0) pen = 0;
++    uint8_t fg = sc->strip[src_tx].fg;
++    uint8_t bg = sc->strip[src_tx].bg;
++    uint8_t pattr = sc->strip[src_tx].pal_attr;
++    for (unsigned sy = 0; sy < 4; sy++) {
++        uint8_t *dst = &sc->reflow_alpha[sy][box_l * 32];
++        memset(dst, 0, (size_t)box_w);
++        unsigned wy = (unsigned)fy * 4u + sy;
++        for (int gx = min_x; gx <= max_x; gx++) {
++            int dx = pen + (gx - min_x);
++            if (dx >= 0 && dx < box_w)
++                dst[dx] = ents[gx >> 5]->texels[wy * 32u + (unsigned)(gx & 31)];
++        }
++    }
++    sc->has_reflow = 1;
++    for (int k = box_l; k <= box_r; k++) {
++        sc->reflow_active[k] = 1;
++        sc->reflow_fg[k] = fg;
++        sc->reflow_bg[k] = bg;
++        sc->reflow_attr[k] = pattr;
++    }
++}
++
++static void hd_battle_center_digits(const GVDP *v, HdStripRowCache *sc, uint16_t row_base, int fy, int box_l, int box_r)
++{
++    const HdEntry *g_ent[12];
++    uint8_t g_inv[12];
++    int n_items = 0;
++    uint8_t fg = 0, bg = 0, pattr = 0;
++    for (int tx = box_l; tx <= box_r && n_items < 12; tx++) {
++        if (sc->strip[tx].entry || sc->reflow_active[tx]) continue;
++        uint16_t ec = vram_read_word(v, (uint16_t)(row_base + tx * 2));
++        if (ec & 0x1800) continue;
++        const HdTileCache *cc = hd_resolve(v, ec & 0x7FFu);
++        if (!cc->entry || cc->entry->kind != 3u || !(cc->entry->aux & 0x8000u)) continue;
++        unsigned cls = (cc->entry->aux >> 12) & 3u;
++        if (cls != 1u && cls != 2u) continue;
++        unsigned inv = (cc->entry->aux >> 14) & 1u;
++        uint8_t fgc = inv ? cc->lo : cc->hi;
++        uint8_t bgc = inv ? cc->hi : cc->lo;
++        uint8_t pa = (uint8_t)(((ec >> 9) & 0x30) | ((ec >> 8) & 0x80));
++        if (n_items == 0) { fg = fgc; bg = bgc; pattr = pa; }
++        else if (fgc != fg || bgc != bg || pa != pattr) break;
++        g_ent[n_items] = cc->entry;
++        g_inv[n_items] = (uint8_t)inv;
++        n_items++;
++    }
++    if (n_items == 0) return;
++    int tot_w = 0;
++    for (int i = 0; i < n_items; i++) tot_w += (int)((g_ent[i]->aux >> 6) & 63u);
++    int box_w = (box_r - box_l + 1) * 32;
++    if (tot_w > box_w) return;
++    int pen = (box_w - tot_w) / 2;
++    for (unsigned sy = 0; sy < 4; sy++) {
++        uint8_t *dst = &sc->reflow_alpha[sy][box_l * 32];
++        memset(dst, 0, (size_t)box_w);
++        int p = pen;
++        unsigned wy = (unsigned)fy * 4u + sy;
++        for (int i = 0; i < n_items; i++) {
++            const HdEntry *ge = g_ent[i];
++            unsigned adv = (ge->aux >> 6) & 63u;
++            unsigned x0 = ge->aux & 63u;
++            const uint8_t *src_row = ge->texels + wy * 32u;
++            uint8_t inv = g_inv[i];
++            for (unsigned gx = 0; gx < adv && x0 + gx < 32u; gx++) {
++                int dx = p + (int)gx;
++                if (dx >= 0 && dx < box_w) {
++                    uint8_t a = src_row[x0 + gx];
++                    if (inv) a = (uint8_t)(255u - a);
++                    if (a > dst[dx]) dst[dx] = a;
++                }
++            }
++            p += (int)adv;
++        }
++    }
++    sc->has_reflow = 1;
++    for (int k = box_l; k <= box_r; k++) {
++        sc->reflow_active[k] = 1;
++        sc->reflow_fg[k] = fg;
++        sc->reflow_bg[k] = bg;
++        sc->reflow_attr[k] = pattr;
++    }
++}
++
++static const HdStripRowCache *hd_scan_strip_row(const GVDP *v, int slot, uint16_t row_base, int wt, int fy)
++{
++    HdStripRowCache *sc = &s_hd_scache[slot & 1];
++    int same_row = (sc->frame_id == s_hd_frame_id && sc->row_base == row_base && sc->wt == wt);
++    if (same_row && (sc->fy == fy || !sc->has_reflow)) {
++        sc->fy = fy;
++        return sc;
++    }
++    sc->frame_id = s_hd_frame_id;
++    sc->row_base = row_base;
++    sc->wt = wt;
++    sc->fy = fy;
++    if (wt > 128) wt = 128;
++    if (!same_row) {
++        memset(sc->strip, 0, (size_t)wt * sizeof(HdStripCell));
++    }
++    memset(sc->reflow_active, 0, (size_t)wt);
++    sc->has_reflow = 0;
++    if (!s_hd_table) return sc;
++    int wmask = wt - 1;
++
++    /* Pass 1: Tokenized 8x8 (up to 20 tiles) and 16x16 (up to 16 tiles) proportional strips.
++     * Independent of fy, so only runs once per 8-pixel tile row! */
++    if (!same_row)
++    for (int tx = 0; tx < wt; tx++) {
++        uint16_t e0 = vram_read_word(v, (uint16_t)(row_base + tx * 2));
++        const HdTileCache *c0 = hd_resolve(v, e0 & 0x7FFu);
++        if (c0->tok8 == 64) {
++            const HdTileCache *c1 = hd_resolve(v, vram_read_word(v, (uint16_t)(row_base + ((tx + 1) & wmask) * 2)) & 0x7FFu);
++            const HdTileCache *c2 = hd_resolve(v, vram_read_word(v, (uint16_t)(row_base + ((tx + 2) & wmask) * 2)) & 0x7FFu);
++            const HdTileCache *c3 = hd_resolve(v, vram_read_word(v, (uint16_t)(row_base + ((tx + 3) & wmask) * 2)) & 0x7FFu);
++            if (c1->tok8 >= 0 && c1->tok8 < 64 && c2->tok8 >= 0 && c2->tok8 < 64 && c3->tok8 >= 0 && c3->tok8 < 64) {
++                unsigned id = ((unsigned)c1->tok8 << 6) | (unsigned)c2->tok8;
++                unsigned chk = (id * 17u + 29u) & 63u;
++                if ((unsigned)c3->tok8 == chk) {
++                    uint8_t pal_attr = (uint8_t)(((e0 >> 9) & 0x30) | ((e0 >> 8) & 0x80));
++                    uint8_t tkey0[8] = { 'S', 4, (uint8_t)(id & 0xFFu), (uint8_t)(id >> 8), 0, 0, 0, 0 };
++                    uint8_t stype8 = hd_find(7, tkey0) ? 4u : 0u;
++                    for (int k = 0; k < 20; k++) {
++                        int dst = (tx + k) & wmask;
++                        if (k >= 4) {
++                            unsigned tik = vram_read_word(v, (uint16_t)(row_base + dst * 2)) & 0x7FFu;
++                            if (hd_popcount(hd_colours(&v->vram[tik * 32u])) > 1) break;
++                        }
++                        uint8_t skey[8] = { 'S', stype8, (uint8_t)(id & 0xFFu), (uint8_t)(id >> 8), (uint8_t)k, 0, 0, 0 };
++                        const HdEntry *se = hd_find(7, skey);
++                        if (!se) break;
++                        sc->strip[dst].entry = se;
++                        sc->strip[dst].fg = c0->tok8_fg;
++                        sc->strip[dst].bg = c0->tok8_bg;
++                        sc->strip[dst].pal_attr = pal_attr;
++                    }
++                    tx += 3;
++                    continue;
++                }
++            }
++        }
++        if (c0->tok8 == 65) {
++            const HdTileCache *c1 = hd_resolve(v, vram_read_word(v, (uint16_t)(row_base + ((tx + 1) & wmask) * 2)) & 0x7FFu);
++            if (c1->tok8 >= 0 && c1->tok8 < 64) {
++                unsigned sid = (unsigned)c1->tok8;
++                uint8_t pal_attr = (uint8_t)(((e0 >> 9) & 0x30) | ((e0 >> 8) & 0x80));
++                for (int k = 0; k < 4; k++) {
++                    int dst = (tx + k) & wmask;
++                    if (k >= 2) {
++                        unsigned tik = vram_read_word(v, (uint16_t)(row_base + dst * 2)) & 0x7FFu;
++                        if (hd_popcount(hd_colours(&v->vram[tik * 32u])) > 1) break;
++                    }
++                    uint8_t skey[8] = { 'S', 3, (uint8_t)sid, 0, (uint8_t)k, 0, 0, 0 };
++                    const HdEntry *se = hd_find(7, skey);
++                    if (!se) break;
++                    sc->strip[dst].entry = se;
++                    sc->strip[dst].fg = c0->tok8_fg;
++                    sc->strip[dst].bg = c0->tok8_bg;
++                    sc->strip[dst].pal_attr = pal_attr;
++                }
++                tx += 1;
++                continue;
++            }
++        }
++        if (c0->tok16 == 64 && (c0->tok16_q == 0 || c0->tok16_q == 2)) {
++            const HdTileCache *c1 = hd_resolve(v, vram_read_word(v, (uint16_t)(row_base + ((tx + 2) & wmask) * 2)) & 0x7FFu);
++            const HdTileCache *c2 = hd_resolve(v, vram_read_word(v, (uint16_t)(row_base + ((tx + 4) & wmask) * 2)) & 0x7FFu);
++            const HdTileCache *c3 = hd_resolve(v, vram_read_word(v, (uint16_t)(row_base + ((tx + 6) & wmask) * 2)) & 0x7FFu);
++            if (c1->tok16 >= 0 && c1->tok16 < 64 && c1->tok16_q == c0->tok16_q &&
++                c2->tok16 >= 0 && c2->tok16 < 64 && c2->tok16_q == c0->tok16_q &&
++                c3->tok16 >= 0 && c3->tok16 < 64 && c3->tok16_q == c0->tok16_q) {
++                unsigned id = ((unsigned)c1->tok16 << 6) | (unsigned)c2->tok16;
++                unsigned chk = (id * 17u + 29u) & 63u;
++                if ((unsigned)c3->tok16 == chk) {
++                    uint8_t stype = (c0->tok16_q == 0) ? 1u : 2u;
++                    uint8_t pal_attr = (uint8_t)(((e0 >> 9) & 0x30) | ((e0 >> 8) & 0x80));
++                    for (int k = 0; k < 16; k++) {
++                        int dst = (tx + k) & wmask;
++                        if (k >= 8) {
++                            unsigned tik = vram_read_word(v, (uint16_t)(row_base + dst * 2)) & 0x7FFu;
++                            if (hd_popcount(hd_colours(&v->vram[tik * 32u])) > 1) break;
++                        }
++                        uint8_t skey[8] = { 'S', stype, (uint8_t)(id & 0xFFu), (uint8_t)(id >> 8), (uint8_t)k, 0, 0, 0 };
++                        const HdEntry *se = hd_find(7, skey);
++                        if (!se) break;
++                        sc->strip[dst].entry = se;
++                        sc->strip[dst].fg = c0->tok16_fg;
++                        sc->strip[dst].bg = c0->tok16_bg;
++                        sc->strip[dst].pal_attr = pal_attr;
++                    }
++                    tx += 7;
++                    continue;
++                }
++            }
++        }
++    }
++
++    /* Pass 1b: Bottom half (stype=5) of 2-row-tall Main Menu strips anchored on tile row above. */
++    if (!same_row) {
++        unsigned ht_p = (unsigned)plane_tiles((REG_PLANE_SIZE(v) >> 4) & 3);
++        unsigned pmask = (unsigned)wt * ht_p * 2u - 1u;
++        unsigned pbase = (unsigned)row_base & ~pmask;
++        uint16_t prev_row = (uint16_t)(pbase | (((unsigned)row_base - (unsigned)(wt * 2)) & pmask));
++        for (int tx = 0; tx < wt; tx++) {
++            uint16_t pe0 = vram_read_word(v, (uint16_t)(prev_row + tx * 2));
++            const HdTileCache *pc0 = hd_resolve(v, pe0 & 0x7FFu);
++            if (pc0->tok8 != 64) continue;
++            const HdTileCache *pc1 = hd_resolve(v, vram_read_word(v, (uint16_t)(prev_row + ((tx + 1) & wmask) * 2)) & 0x7FFu);
++            const HdTileCache *pc2 = hd_resolve(v, vram_read_word(v, (uint16_t)(prev_row + ((tx + 2) & wmask) * 2)) & 0x7FFu);
++            const HdTileCache *pc3 = hd_resolve(v, vram_read_word(v, (uint16_t)(prev_row + ((tx + 3) & wmask) * 2)) & 0x7FFu);
++            if (pc1->tok8 < 0 || pc1->tok8 >= 64 || pc2->tok8 < 0 || pc2->tok8 >= 64 || pc3->tok8 < 0 || pc3->tok8 >= 64)
++                continue;
++            unsigned id = ((unsigned)pc1->tok8 << 6) | (unsigned)pc2->tok8;
++            unsigned chk = (id * 17u + 29u) & 63u;
++            if ((unsigned)pc3->tok8 != chk) continue;
++            uint8_t bkey0[8] = { 'S', 5, (uint8_t)(id & 0xFFu), (uint8_t)(id >> 8), 0, 0, 0, 0 };
++            if (!hd_find(7, bkey0)) continue;
++            uint8_t pal_attr = (uint8_t)(((pe0 >> 9) & 0x30) | ((pe0 >> 8) & 0x80));
++            for (int k = 0; k < 20; k++) {
++                int dst = (tx + k) & wmask;
++                if (sc->strip[dst].entry) break;
++                unsigned ctik = vram_read_word(v, (uint16_t)(row_base + dst * 2)) & 0x7FFu;
++                if (hd_popcount(hd_colours(&v->vram[ctik * 32u])) > 1) break;
++                uint8_t skey[8] = { 'S', 5, (uint8_t)(id & 0xFFu), (uint8_t)(id >> 8), (uint8_t)k, 0, 0, 0 };
++                const HdEntry *se = hd_find(7, skey);
++                if (!se) break;
++                sc->strip[dst].entry = se;
++                sc->strip[dst].fg = pc0->tok8_fg;
++                sc->strip[dst].bg = pc0->tok8_bg;
++                sc->strip[dst].pal_attr = pal_attr;
++            }
++            tx += 3;
++        }
++    }
++
++    /* Pass 1.5: Battle screen bottom HUD — center all unit names, counts, labels & stats symmetrically.
++     * Uniquely identified by a 7-tile stype-0 battle label strip at tx=17..23. */
++    if (wt >= 40 &&
++        sc->strip[17].entry && sc->strip[17].entry->kind == 7u &&
++        sc->strip[17].entry->key[0] == 'S' && sc->strip[17].entry->key[1] == 0 &&
++        sc->strip[17].entry->key[4] == 0 &&
++        sc->strip[23].entry && sc->strip[23].entry->key[4] == 6 &&
++        !sc->strip[24].entry) {
++        hd_battle_center_strip(sc, fy, 17, 7, 16, 23);
++        if (sc->strip[3].entry && sc->strip[3].entry->key[4] == 0)
++            hd_battle_center_strip(sc, fy, 3, 8, 2, 10);
++        if (sc->strip[29].entry && sc->strip[29].entry->key[4] == 0)
++            hd_battle_center_strip(sc, fy, 29, 8, 29, 37);
++        if (!sc->reflow_active[2])
++            hd_battle_center_digits(v, sc, row_base, fy, 2, 10);
++        if (!sc->reflow_active[29])
++            hd_battle_center_digits(v, sc, row_base, fy, 29, 37);
++        hd_battle_center_digits(v, sc, row_base, fy, 12, 15);
++        hd_battle_center_digits(v, sc, row_base, fy, 24, 27);
++    }
++
++    /* Pass 2: Proportional reflow of contiguous 8x8 ASCII/digit runs (kind 3 with aux bit 15). */
++    for (int tx = 0; tx < wt; tx++) {
++        if (sc->strip[tx].entry || sc->reflow_active[tx]) continue;
++        uint16_t e0 = vram_read_word(v, (uint16_t)(row_base + tx * 2));
++        if (e0 & 0x1800) continue;
++        const HdTileCache *c0 = hd_resolve(v, e0 & 0x7FFu);
++        if (!c0->entry || c0->entry->kind != 3u || !(c0->entry->aux & 0x8000u)) continue;
++        unsigned inv0 = (c0->entry->aux >> 14) & 1u;
++        uint8_t fg = inv0 ? c0->lo : c0->hi;
++        uint8_t bg = inv0 ? c0->hi : c0->lo;
++        uint8_t pattr = (uint8_t)(((e0 >> 9) & 0x30) | ((e0 >> 8) & 0x80));
++        unsigned cls0 = (c0->entry->aux >> 12) & 3u;
++
++        /* Collect items in run [tx .. end_tx]. */
++        const HdEntry *g_ent[48];
++        uint8_t g_inv[48];
++        int n_items = 0, n_glyphs = 0, end_tx = tx, sp_run = 0;
++        unsigned last_cls = cls0;
++        int cur = tx;
++        while (cur < wt && n_items < 48) {
++            if (sc->strip[cur].entry || sc->reflow_active[cur]) break;
++            uint16_t ec = vram_read_word(v, (uint16_t)(row_base + cur * 2));
++            if (ec & 0x1800) break;
++            uint8_t pa = (uint8_t)(((ec >> 9) & 0x30) | ((ec >> 8) & 0x80));
++            const HdTileCache *cc = hd_resolve(v, ec & 0x7FFu);
++            if (cc->entry && cc->entry->kind == 3u && (cc->entry->aux & 0x8000u) && pa == pattr) {
++                unsigned invc = (cc->entry->aux >> 14) & 1u;
++                uint8_t fgc = invc ? cc->lo : cc->hi;
++                uint8_t bgc = invc ? cc->hi : cc->lo;
++                if (fgc != fg || bgc != bg) break;
++                unsigned clsc = (cc->entry->aux >> 12) & 3u;
++                if (sp_run > 0) {
++                    int can_bridge = (last_cls == 2u) || (last_cls == 0u && clsc == 0u);
++                    if (!can_bridge) break;
++                    g_ent[n_items] = NULL;
++                    g_inv[n_items] = 0;
++                    n_items++;
++                    sp_run = 0;
++                }
++                g_ent[n_items] = cc->entry;
++                g_inv[n_items] = (uint8_t)invc;
++                n_items++;
++                n_glyphs++;
++                last_cls = clsc;
++                end_tx = cur;
++                cur++;
++                continue;
++            }
++            if ((pa == pattr || bg == 0) && hd_tile_is_blank_bg(v, ec & 0x7FFu, bg) && sp_run < 2 && last_cls != 3u) {
++                sp_run++;
++                cur++;
++                continue;
++            }
++            break;
++        }
++        if (n_glyphs < 2) continue;
++
++        int tot_w = 0;
++        for (int i = 0; i < n_items; i++) {
++            tot_w += g_ent[i] ? (int)((g_ent[i]->aux >> 6) & 63u) : 8;
++        }
++        int box_tiles = end_tx - tx + 1;
++        int box_w = box_tiles * 32;
++        if (tot_w > box_w) { tx = end_tx; continue; }
++
++        int lead_b = (tx > 0) && hd_tile_is_blank_bg(v, vram_read_word(v, (uint16_t)(row_base + (tx - 1) * 2)) & 0x7FFu, bg);
++        int trail_b = (end_tx + 1 < wt) && hd_tile_is_blank_bg(v, vram_read_word(v, (uint16_t)(row_base + (end_tx + 1) * 2)) & 0x7FFu, bg);
++        int pen;
++        if (cls0 == 1u || cls0 == 2u) {
++            int last_adv = g_ent[n_items - 1] ? (int)((g_ent[n_items - 1]->aux >> 6) & 63u) : 16;
++            int rpad = (32 - last_adv) / 2;
++            if (rpad < 2) rpad = 2;
++            pen = box_w - tot_w - rpad;
++            if (pen < 0) pen = 0;
++        } else if (last_cls == 3u) {
++            pen = 2; /* Labels ending in ':' (MOV:, GAS:) always stay flush-left! */
++        } else if (lead_b && trail_b) {
++            pen = (box_w - tot_w) / 2;
++        } else {
++            pen = 2;
++        }
++
++        for (unsigned sy = 0; sy < 4; sy++) {
++            uint8_t *dst = &sc->reflow_alpha[sy][tx * 32];
++            memset(dst, 0, (size_t)box_w);
++            int p = pen;
++            unsigned wy = (unsigned)fy * 4u + sy;
++            for (int i = 0; i < n_items; i++) {
++                const HdEntry *ge = g_ent[i];
++                if (!ge) { p += 8; continue; }
++                unsigned adv = (ge->aux >> 6) & 63u;
++                unsigned x0 = ge->aux & 63u;
++                const uint8_t *src_row = ge->texels + wy * 32u;
++                uint8_t inv = g_inv[i];
++                for (unsigned gx = 0; gx < adv && x0 + gx < 32u; gx++) {
++                    int dx = p + (int)gx;
++                    if (dx >= 0 && dx < box_w) {
++                        uint8_t a = src_row[x0 + gx];
++                        if (inv) a = (uint8_t)(255u - a);
++                        if (a > dst[dx]) dst[dx] = a;
++                    }
++                }
++                p += (int)adv;
++            }
++        }
++        sc->has_reflow = 1;
++        for (int k = tx; k <= end_tx; k++) {
++            sc->reflow_active[k] = 1;
++            sc->reflow_fg[k] = fg;
++            sc->reflow_bg[k] = bg;
++            sc->reflow_attr[k] = pattr;
++        }
++        tx = end_tx;
++    }
++
++    /* Pass 3: Proportional reflow of contiguous 16x16 fixed ASCII/digit runs (kind 4 with aux bit 15). */
++    for (int tx = 0; tx + 1 < wt; tx++) {
++        if (sc->strip[tx].entry || sc->reflow_active[tx]) continue;
++        uint16_t e0 = vram_read_word(v, (uint16_t)(row_base + tx * 2));
++        if (e0 & 0x1800) continue;
++        const HdTileCache *c0 = hd_resolve(v, e0 & 0x7FFu);
++        if (!c0->entry || c0->entry->kind != 4u || !(c0->entry->aux & 0x8000u)) continue;
++        unsigned q0 = c0->entry->key[32];
++        if (q0 != 0u && q0 != 2u) continue;
++        uint16_t e0r = vram_read_word(v, (uint16_t)(row_base + (tx + 1) * 2));
++        const HdTileCache *c0r = hd_resolve(v, e0r & 0x7FFu);
++        if (!c0r->entry || c0r->entry->kind != 4u || !(c0r->entry->aux & 0x8000u) || c0r->entry->key[32] != q0 + 1u)
++            continue;
++
++        unsigned inv0 = (c0->entry->aux >> 14) & 1u;
++        uint8_t fg = inv0 ? c0->lo : c0->hi;
++        uint8_t bg = inv0 ? c0->hi : c0->lo;
++        uint8_t pattr = (uint8_t)(((e0 >> 9) & 0x30) | ((e0 >> 8) & 0x80));
++        unsigned cls0 = (c0->entry->aux >> 12) & 3u;
++
++        const HdEntry *g_l[24], *g_r[24];
++        uint8_t g_inv[24];
++        int n_items = 0, n_glyphs = 0, end_tx = tx + 1, sp_cells = 0;
++        unsigned last_cls = cls0;
++        int cur = tx;
++        while (cur + 1 < wt && n_items < 24) {
++            if (sc->strip[cur].entry || sc->reflow_active[cur] ||
++                sc->strip[cur + 1].entry || sc->reflow_active[cur + 1]) break;
++            uint16_t el = vram_read_word(v, (uint16_t)(row_base + cur * 2));
++            uint16_t er = vram_read_word(v, (uint16_t)(row_base + (cur + 1) * 2));
++            if ((el | er) & 0x1800) break;
++            uint8_t pa = (uint8_t)(((el >> 9) & 0x30) | ((el >> 8) & 0x80));
++            const HdTileCache *cl = hd_resolve(v, el & 0x7FFu);
++            const HdTileCache *cr = hd_resolve(v, er & 0x7FFu);
++            if (cl->entry && cl->entry->kind == 4u && (cl->entry->aux & 0x8000u) && cl->entry->key[32] == q0 &&
++                cr->entry && cr->entry->kind == 4u && (cr->entry->aux & 0x8000u) && cr->entry->key[32] == q0 + 1u &&
++                pa == pattr) {
++                unsigned invc = (cl->entry->aux >> 14) & 1u;
++                uint8_t fgc = invc ? cl->lo : cl->hi;
++                uint8_t bgc = invc ? cl->hi : cl->lo;
++                if (fgc != fg || bgc != bg) break;
++                unsigned clsc = (cl->entry->aux >> 12) & 3u;
++                if (sp_cells > 0) {
++                    int can_bridge = (last_cls == 2u) || (last_cls == 0u && clsc == 0u);
++                    if (!can_bridge) break;
++                    g_l[n_items] = NULL; g_r[n_items] = NULL; g_inv[n_items] = 0;
++                    n_items++;
++                    sp_cells = 0;
++                }
++                g_l[n_items] = cl->entry; g_r[n_items] = cr->entry; g_inv[n_items] = (uint8_t)invc;
++                n_items++;
++                n_glyphs++;
++                last_cls = clsc;
++                end_tx = cur + 1;
++                cur += 2;
++                continue;
++            }
++            if ((pa == pattr || bg == 0) &&
++                hd_tile_is_blank_bg(v, el & 0x7FFu, bg) &&
++                hd_tile_is_blank_bg(v, er & 0x7FFu, bg) && sp_cells < 2 && last_cls != 3u) {
++                sp_cells++;
++                cur += 2;
++                continue;
++            }
++            break;
++        }
++        if (n_glyphs < 2) continue;
++
++        int tot_w = 0;
++        for (int i = 0; i < n_items; i++) {
++            tot_w += g_l[i] ? (int)((g_l[i]->aux >> 6) & 63u) : 14;
++        }
++        int box_w = (end_tx - tx + 1) * 32;
++        if (tot_w > box_w) { tx = end_tx; continue; }
++
++        int lead_b = (tx > 0) && hd_tile_is_blank_bg(v, vram_read_word(v, (uint16_t)(row_base + (tx - 1) * 2)) & 0x7FFu, bg);
++        int trail_b = (end_tx + 1 < wt) && hd_tile_is_blank_bg(v, vram_read_word(v, (uint16_t)(row_base + (end_tx + 1) * 2)) & 0x7FFu, bg);
++        int has_dot = 0;
++        for (int i = 0; i < n_items; i++) {
++            if (g_l[i] && (((g_l[i]->aux >> 12) & 3u) == 2u)) has_dot = 1;
++        }
++        int pen;
++        if (cls0 == 1u || cls0 == 2u) {
++            int left_align_date = 0;
++            if (cls0 == 1u && has_dot) {
++                /* Standalone 16x16 date (Scenario Card: 開戰 39. 9. 1) aligns flush-left with
++                 * 白色方案 / 溫帶 1 above it; stacked dates (Turn Start: 現在/大勝/期限 at row ±3/±6)
++                 * stay right-aligned so their right edges line up cleanly! */
++                unsigned ht_p = (unsigned)plane_tiles((REG_PLANE_SIZE(v) >> 4) & 3);
++                unsigned pbytes = (unsigned)wt * ht_p * 2u;
++                unsigned pmask = pbytes - 1u;
++                unsigned pbase = (unsigned)row_base & ~pmask;
++                int stacked = 0;
++                static const int drs[4] = { -6, -3, 3, 6 };
++                for (int d = 0; d < 4; d++) {
++                    unsigned nb = pbase | (((unsigned)row_base + (unsigned)(drs[d] * wt * 2)) & pmask);
++                    uint16_t en = vram_read_word(v, (uint16_t)(nb + (unsigned)tx * 2u));
++                    const HdTileCache *cn = hd_resolve(v, en & 0x7FFu);
++                    if (cn->entry && cn->entry->kind == 4u && (cn->entry->aux & 0x8000u) &&
++                        cn->entry->key[32] == q0 && (((cn->entry->aux >> 12) & 3u) == 1u)) {
++                        stacked = 1;
++                        break;
++                    }
++                }
++                if (!stacked) left_align_date = 1;
++            }
++            pen = left_align_date ? 4 : (box_w - tot_w - 4);
++            if (pen < 0) pen = 0;
++        } else if (lead_b && trail_b) {
++            pen = (box_w - tot_w) / 2;
++        } else {
++            pen = 4;
++        }
++
++        for (unsigned sy = 0; sy < 4; sy++) {
++            uint8_t *dst = &sc->reflow_alpha[sy][tx * 32];
++            memset(dst, 0, (size_t)box_w);
++            int p = pen;
++            unsigned wy = (unsigned)fy * 4u + sy;
++            for (int i = 0; i < n_items; i++) {
++                if (!g_l[i]) { p += 14; continue; }
++                unsigned adv = (g_l[i]->aux >> 6) & 63u;
++                unsigned x0 = g_l[i]->aux & 63u;
++                const uint8_t *sl = g_l[i]->texels + wy * 32u;
++                const uint8_t *sr = g_r[i]->texels + wy * 32u;
++                uint8_t inv = g_inv[i];
++                for (unsigned gx = 0; gx < adv && x0 + gx < 64u; gx++) {
++                    int dx = p + (int)gx;
++                    if (dx >= 0 && dx < box_w) {
++                        unsigned sx = x0 + gx;
++                        uint8_t a = (sx < 32u) ? sl[sx] : sr[sx - 32u];
++                        if (inv) a = (uint8_t)(255u - a);
++                        if (a > dst[dx]) dst[dx] = a;
++                    }
++                }
++                p += (int)adv;
++            }
++        }
++        sc->has_reflow = 1;
++        for (int k = tx; k <= end_tx; k++) {
++            sc->reflow_active[k] = 1;
++            sc->reflow_fg[k] = fg;
++            sc->reflow_bg[k] = bg;
++            sc->reflow_attr[k] = pattr;
++        }
++        tx = end_tx;
++    }
++    return sc;
++}
++
++/* One plane (or the window) for source columns [x0, x1) into S HD rows. */
++static void hd_plane(const GVDP *v, int slot, uint8_t rows[][GVDP_HD_MAXW],
++                     uint8_t tags[][GVDP_HD_MAXW], uint8_t alphas[][GVDP_HD_MAXW],
++                     uint8_t fgs[][GVDP_HD_MAXW], uint8_t bgs[][GVDP_HD_MAXW],
++                     unsigned S, uint16_t base, int wt, int ht, int x0, int x1, int scroll_x, int py_src)
++{
++    int wpx = wt * 8, hpx = ht * 8;
++    int py = py_src & (hpx - 1);
++    int fy = py & 7;
++    uint16_t row_base = (uint16_t)(base + (py >> 3) * wt * 2);
++    const HdStripRowCache *rc = hd_scan_strip_row(v, slot, row_base, wt, fy);
++    for (int x = x0; x < x1; x++) {
++        int px = (x - scroll_x) & (wpx - 1);
++        int tx = px >> 3;
++        uint16_t e = vram_read_word(v, (uint16_t)(row_base + tx * 2));
++        unsigned ti = e & 0x7FFu;
++        unsigned fx = (unsigned)px & 7u;
++        int hf = (e & 0x0800) != 0, vf = (e & 0x1000) != 0;
++        uint8_t attr = (uint8_t)(((e >> 9) & 0x30) | ((e >> 8) & 0x80));
++        uint8_t pal_base = (uint8_t)((e >> 9) & 0x30);
++        int is_reflow = (S == 4u && tx < 128 && rc->reflow_active[tx]);
++        const HdStripCell *sc = (!is_reflow && tx < 128 && rc->strip[tx].entry) ? &rc->strip[tx] : NULL;
++        const HdTileCache *c = NULL;
++        const HdEntry *he = NULL;
++        uint8_t fg_nib, bg_nib;
++        if (is_reflow) {
++            fg_nib = rc->reflow_fg[tx];
++            bg_nib = rc->reflow_bg[tx];
++            attr = rc->reflow_attr[tx];
++            pal_base = (uint8_t)(attr & 0x30u);
++            hf = 0; vf = 0;
++        } else if (sc) {
++            he = sc->entry;
++            fg_nib = sc->fg;
++            bg_nib = sc->bg;
++            attr = sc->pal_attr;
++            pal_base = (uint8_t)(attr & 0x30u);
++            hf = 0; vf = 0;
++        } else {
++            c = hd_resolve(v, ti);
++            he = c->entry;
++            fg_nib = c->hi;
++            bg_nib = c->lo;
++        }
++        unsigned side = 8u * S;
++        uint8_t base_tag = is_reflow ? (bg_nib ? 2u : 3u) :
++                           !he ? 0u : (he->kind >= 3u) ? (bg_nib ? 2u : 3u) : 1u;
++        uint8_t fg_col = (uint8_t)(pal_base | (fg_nib & 15u));
++        uint8_t bg_col = (uint8_t)(pal_base | (bg_nib & 15u));
++        for (unsigned sy = 0; sy < S; sy++) {
++            unsigned w = (unsigned)fy * S + sy;
++            if (vf) w = side - 1u - w;
++            uint8_t *out = &rows[sy][(unsigned)x * S];
++            uint8_t *tout = &tags[sy][(unsigned)x * S];
++            uint8_t *aout = &alphas[sy][(unsigned)x * S];
++            uint8_t *fout = &fgs[sy][(unsigned)x * S];
++            uint8_t *bout = &bgs[sy][(unsigned)x * S];
++            for (unsigned sx = 0; sx < S; sx++) {
++                unsigned u = fx * S + sx;
++                if (hf) u = side - 1u - u;
++                if (base_tag >= 2u) {
++                    uint8_t aa = is_reflow ? rc->reflow_alpha[sy][(unsigned)tx * 32u + u]
++                                           : hd_alpha_e(he, u, w, S);
++                    unsigned nib = (aa >= 128u) ? fg_nib : bg_nib;
++                    out[sx] = (uint8_t)(attr | nib | (nib ? 0x40 : 0));
++                    tout[sx] = base_tag;
++                    aout[sx] = aa;
++                    fout[sx] = fg_col;
++                    bout[sx] = bg_col;
++                } else {
++                    unsigned nib = hd_texel(v, c, ti, u, w, S);
++                    out[sx] = (uint8_t)(attr | nib | (nib ? 0x40 : 0));
++                    tout[sx] = base_tag;
++                }
++            }
++        }
++    }
++}
++
++static GvdpHdLayerHook  s_hd_layer_hook;
++static GvdpHdSpriteHook s_hd_sprite_hook;
++static void            *s_hd_hook_user;
++
++void gvdp_hd_set_hooks(GvdpHdLayerHook layers, GvdpHdSpriteHook sprite, void *user)
++{
++    s_hd_layer_hook = layers; s_hd_sprite_hook = sprite; s_hd_hook_user = user;
++}
++
++/* Side margins (genesis_vdp.h): planes A/B of the left and right margin. */
++#define GVDP_HD_MARGW (GVDP_HD_MAX_MARGIN * GVDP_HD_MAX_SCALE)
++static int               s_hd_margin, s_hd_margin_was_drawn;
++static GvdpHdMarginHook  s_hd_margin_hook;
++static void             *s_hd_margin_user;
++static uint8_t s_hd_ml[2][GVDP_HD_MAX_SCALE][GVDP_HD_MARGW];
++static uint8_t s_hd_mr[2][GVDP_HD_MAX_SCALE][GVDP_HD_MARGW];
++static const uint8_t s_hd_mzero[GVDP_HD_MARGW] = {0};
++
++void gvdp_hd_set_margin(int px)
++{
++    s_hd_margin = px < 0 ? 0 : px > GVDP_HD_MAX_MARGIN ? GVDP_HD_MAX_MARGIN : px;
++}
++int gvdp_hd_margin(void) { return s_hd_scale ? s_hd_margin : 0; }
++void gvdp_hd_set_margin_hook(GvdpHdMarginHook hook, void *user)
++{
++    s_hd_margin_hook = hook; s_hd_margin_user = user;
++}
++int gvdp_hd_margin_drawn(void) { return s_hd_margin_was_drawn; }
++
++static uint8_t s_hd_a[GVDP_HD_MAX_SCALE][GVDP_HD_MAXW];
++static uint8_t s_hd_b[GVDP_HD_MAX_SCALE][GVDP_HD_MAXW];
++static uint8_t s_hd_si[GVDP_HD_MAX_SCALE][GVDP_HD_MAXW];
++static uint8_t s_hd_so[GVDP_HD_MAX_SCALE][GVDP_HD_MAXW];
++static uint8_t s_hd_sh[GVDP_HD_MAX_SCALE][GVDP_HD_MAXW];
++static uint8_t s_hd_ss[GVDP_HD_MAX_SCALE][GVDP_HD_MAXW];
++static uint8_t s_hd_sl[GVDP_HD_MAX_SCALE][GVDP_HD_MAXW];
++static uint8_t s_hd_drawn[GVDP_HD_MAX_SCALE][GVDP_HD_MAXW];
++
++/* Sprites of one raster line at scale S: same selection, limits and masking as
++ * sprite_render_line, without touching the status flags. */
++static void hd_sprites(const GVDP *v, int line, unsigned S, int w)
++{
++    int total = w * (int)S;
++    for (unsigned r = 0; r < S; r++) {
++        memset(s_hd_so[r], 0, (size_t)total); memset(s_hd_ss[r], 0, (size_t)total);
++        memset(s_hd_sl[r], 0, (size_t)total); memset(s_hd_drawn[r], 0, (size_t)total);
++        memset(s_hd_stag[r], 0, (size_t)total);
++    }
++    int h40 = MODE4_H40(v);
++    int max_sprites = h40 ? 80 : 64, max_per_line = h40 ? 20 : 16;
++    int sh_mode = MODE4_SHI(v) != 0;
++    uint16_t sat = (uint16_t)((REG_SPRITE_NT(v) & 0x7F) << 9);
++    int link = 0, on_line = 0, budget = w;
++    if (line <= s_hd_spos_line) hd_spos_build(v);       /* new frame */
++    s_hd_spos_line = line;
++    for (int n = 0; n < max_sprites; n++) {
++        uint16_t e = (uint16_t)(sat + link * 8);
++        int y = (vram_read_word(v, e) & 0x3FF) - 128;
++        uint8_t sz = v->vram[(uint16_t)(e + 2)];
++        int hsz = ((sz >> 2) & 3) + 1, vsz = (sz & 3) + 1;
++        int height = vsz * 8, width = hsz * 8;
++        int next = v->vram[(uint16_t)(e + 3)] & 0x7F;
++        if (line >= y && line < y + height) {
++            if (++on_line > max_per_line && !s_unlimited_sprites) break;
++            uint16_t attr = vram_read_word(v, (uint16_t)(e + 4));
++            int xword = vram_read_word(v, (uint16_t)(e + 6)) & 0x3FF;
++            if (xword == 0 && on_line > 1) break;
++            int screen_x = xword - 128;
++            int tile = attr & 0x07FF, pal = (attr >> 13) & 3, pri = (attr & 0x8000) != 0;
++            int hf = (attr & 0x0800) != 0, vf = (attr & 0x1000) != 0;
++            int draw_x = screen_x;    /* the hook may move the sprite sideways in the HD frame */
++            if (s_hd_sprite_hook && s_hd_sprite_hook(s_hd_hook_user, &draw_x, y, sz, attr)) {
++                budget -= width;
++                if (budget <= 0 && !s_unlimited_sprites) break;
++                if (next == 0) break;
++                link = next;
++                continue;
++            }
++            unsigned cell = 8u * S;
++            for (unsigned sy = 0; sy < S; sy++) {
++                unsigned vs = (unsigned)(line - y) * S + sy;
++                if (vf) vs = (unsigned)height * S - 1u - vs;
++                unsigned celly = vs / cell, wv = vs % cell;
++                for (int lx = 0; lx < width; lx++) {
++                    int sx0 = draw_x + lx;
++                    if (sx0 < 0 || sx0 >= w) continue;
++                    for (unsigned sx = 0; sx < S; sx++) {
++                        unsigned us = (unsigned)lx * S + sx;
++                        if (hf) us = (unsigned)width * S - 1u - us;
++                        unsigned cellx = us / cell, u = us % cell;
++                        unsigned ti = (unsigned)(tile + (int)cellx * vsz + (int)celly) & 0x7FFu;
++                        const HdTileCache *c = hd_resolve(v, ti);
++                        const HdEntry *he = c->entry;
++                        unsigned hlo = c->lo, hhi = c->hi;
++                        if (!hf && !vf && !(he && he->kind == 0)) {
++                            HdSpritePos *sp = hd_spos_find(screen_x + 8 * (int)cellx, y + 8 * (int)celly);
++                            if (sp && sp->ti == ti) {
++                                if (!sp->done) { sp->done = 1; sp->used = hd_spos_cell(v, sp) ? 2 : 1; }
++                                if (sp->used == 2) { he = sp->entry; hlo = sp->lo; hhi = sp->hi; }
++                            }
++                        }
++                        unsigned o = (unsigned)sx0 * S + sx;
++                        if (he && he->kind >= 3u) {
++                            uint8_t aa = hd_alpha_e(he, u, wv, S);
++                            unsigned nib = (aa >= 128u) ? hhi : hlo;
++                            if (!hlo && !aa) continue;
++                            if (!s_hd_drawn[sy][o] && !s_hd_stag[sy][o]) {
++                                s_hd_stag[sy][o] = hlo ? 2u : 3u;
++                                s_hd_salpha[sy][o] = aa;
++                                s_hd_sfg[sy][o] = (uint8_t)(pal * 16 + (int)hhi);
++                                s_hd_sbg[sy][o] = (uint8_t)(pal * 16 + (int)hlo);
++                                s_hd_spri[sy][o] = (uint8_t)pri;
++                            }
++                            if (!nib || s_hd_drawn[sy][o]) continue;
++                            s_hd_si[sy][o] = (uint8_t)(pal * 16 + (int)nib);
++                            s_hd_so[sy][o] = 1;
++                            s_hd_sh[sy][o] = (uint8_t)pri;
++                            s_hd_drawn[sy][o] = 1;
++                            continue;
++                        }
++                        unsigned nib = hd_texel_e(v, he, hlo, hhi, ti, u, wv, S);
++                        if (!nib) continue;
++                        if (s_hd_drawn[sy][o]) continue;
++                        if (sh_mode && pal == 3 && nib == 14) s_hd_sl[sy][o] = 1;
++                        else if (sh_mode && pal == 3 && nib == 15) s_hd_ss[sy][o] = 1;
++                        else {
++                            s_hd_si[sy][o] = (uint8_t)(pal * 16 + (int)nib);
++                            s_hd_so[sy][o] = 1;
++                            s_hd_sh[sy][o] = (uint8_t)pri;
++                            s_hd_drawn[sy][o] = 1;
++                            if (he && !s_hd_stag[sy][o]) s_hd_stag[sy][o] = 1u;
++                        }
++                    }
++                }
++            }
++            budget -= width;
++            if (budget <= 0 && !s_unlimited_sprites) break;
++        }
++        if (next == 0) break;
++        link = next;
++    }
++}
++
++int gvdp_render_scanline_hd(GVDP *v, int line, uint8_t *out, int stride)
++{
++    unsigned S = (unsigned)s_hd_scale;
++    if (!S || MODE4_IM2(v) || s_host_sprites || s_ext_tiles ||
++        s_sprite_patterns[0] || s_sprite_patterns[1] || s_ws_bgdiag)
++        return 0;
++    int w = gvdp_screen_width(v);
++    if (clamp_ws_extra(w) || s_ws_canvas_w > w || line < 0 || line >= GVDP_MAX_HEIGHT)
++        return 0;
++    int total = w * (int)S;
++    int moff = s_hd_margin * (int)S;                    /* margin columns on each side */
++    uint8_t backdrop = (uint8_t)(REG_BACKDROP(v) & 0x3F);
++    s_hd_margin_was_drawn = 0;
++    if (!gvdp_display_enabled(v)) {
++        for (unsigned r = 0; r < S; r++) {
++            memset(out + r * (unsigned)stride, backdrop, (size_t)(total + 2 * moff));
++            memset(s_hd_otag[r], 0, (size_t)total);
++        }
++        s_hd_has_clean_bg1x = 0;
++        return total + 2 * moff;
++    }
++    if (line == 0) {
++        s_hd_stamp++;
++        s_hd_frame_id++;
++    }
++
++    int wt = plane_tiles(REG_PLANE_SIZE(v) & 3), ht = plane_tiles((REG_PLANE_SIZE(v) >> 4) & 3);
++    uint16_t base_a = (uint16_t)((REG_PLANEA_NT(v) & 0x38) << 10);
++    uint16_t base_b = (uint16_t)((REG_PLANEB_NT(v) & 7) << 13);
++    int win_wt = MODE4_H40(v) ? 64 : 32;
++    uint16_t base_w = MODE4_H40(v) ? (uint16_t)((REG_WINDOW_NT(v) & 0x3E) << 10)
++                                   : (uint16_t)((REG_WINDOW_NT(v) & 0x3F) << 10);
++    uint16_t hbase = (uint16_t)((REG_HSCROLL_NT(v) & 0x3F) << 10);
++    int hmode = REG_MODE3(v) & 3;
++    int hidx = hmode == 0 ? 0 : hmode == 2 ? (line & ~7) : line;
++    int hs_a = vram_read_word(v, (uint16_t)(hbase + hidx * 4)) & 0x3FF;
++    int hs_b = vram_read_word(v, (uint16_t)(hbase + hidx * 4 + 2)) & 0x3FF;
++    int two_cell = (REG_MODE3(v) & 4) != 0;
++    unsigned wx = REG_WINDOW_X(v), wy = REG_WINDOW_Y(v);
++    int window_x = (int)(wx & 31) * 16, window_y = (int)(wy & 31) * 8;
++    int right = (wx & 0x80) != 0;
++    int vertical = (wy & 0x80) ? line >= window_y : line < window_y;
++
++    /* Spans of 16 columns (2-cell vscroll granularity), split at the window edge. */
++    for (int x = 0; x < w;) {
++        int boundary = ((x >> 4) + 1) * 16;
++        if (boundary > w) boundary = w;
++        if (window_x > x && window_x < boundary) boundary = window_x;
++        int va = v->vsram[0] & 0x3FF, vb = v->vsram[1] & 0x3FF;
++        if (two_cell) {
++            int col = (x >> 4) * 2;
++            va = v->vsram[col % GVDP_VSRAM_ENTRIES] & 0x3FF;
++            vb = v->vsram[(col + 1) % GVDP_VSRAM_ENTRIES] & 0x3FF;
++        }
++        int horizontal = right ? x >= window_x : x < window_x;
++        if (horizontal || vertical)
++            hd_plane(v, 0, s_hd_a, s_hd_atag, s_hd_aalpha, s_hd_afg, s_hd_abg, S, base_w, win_wt, 32, x, boundary, 0, line);
++        else
++            hd_plane(v, 0, s_hd_a, s_hd_atag, s_hd_aalpha, s_hd_afg, s_hd_abg, S, base_a, wt, ht, x, boundary, hs_a, line + va);
++        hd_plane(v, 1, s_hd_b, s_hd_btag, s_hd_balpha, s_hd_bfg, s_hd_bbg, S, base_b, wt, ht, x, boundary, hs_b, line + vb);
++        x = boundary;
++    }
++    if (s_hd_layer_hook)
++        s_hd_layer_hook(s_hd_hook_user, v, line, S, w, &s_hd_a[0][0], &s_hd_b[0][0], GVDP_HD_MAXW);
++    hd_sprites(v, line, S, w);
++    int sh_mode = MODE4_SHI(v) != 0;
++    for (unsigned r = 0; r < S; r++)
++        gvdp_compose_span(out + r * (unsigned)stride + moff, s_hd_a[r], s_hd_b[r], s_hd_si[r],
++                          s_hd_so[r], s_hd_sh[r], s_hd_ss[r], s_hd_sl[r], total, backdrop, sh_mode);
++
++    /* Resolve winning HD / 8-bit AA overlay metadata per pixel. */
++    int any_trans_aa = 0;
++    for (unsigned r = 0; r < S; r++) {
++        for (int x = 0; x < total; x++) {
++            uint8_t st = s_hd_stag[r][x], at = s_hd_atag[r][x], bt = s_hd_btag[r][x];
++            if (st == 3u || at == 3u || bt == 3u) any_trans_aa = 1;
++            if (!st && !at && !bt) {
++                s_hd_otag[r][x] = 0;
++                continue;
++            }
++            unsigned a = s_hd_a[r][x], b = s_hd_b[r][x];
++            unsigned so = s_hd_so[r][x], spri = s_hd_spri[r][x];
++            unsigned s_vis = so || (st >= 2u);
++            unsigned sh = s_vis && (so ? s_hd_sh[r][x] : spri);
++            unsigned ah = ((a & 0xC0u) == 0xC0u) || (at == 3u && s_hd_aalpha[r][x] > 0 && (a & 0x80u));
++            unsigned bh = ((b & 0xC0u) == 0xC0u) || (bt == 3u && s_hd_balpha[r][x] > 0 && (b & 0x80u));
++            unsigned ao = ((a & 0x40u) != 0) || (at == 3u && s_hd_aalpha[r][x] > 0);
++            unsigned bo = ((b & 0x40u) != 0) || (bt == 3u && s_hd_balpha[r][x] > 0);
++            /* Winning layer: 3=sprite, 2=plane A, 1=plane B, 0=backdrop */
++            unsigned win = sh ? 3u : ah ? 2u : bh ? 1u : s_vis ? 3u : ao ? 2u : bo ? 1u : 0u;
++            uint8_t wt_tag = (win == 3u) ? st : (win == 2u) ? at : (win == 1u) ? bt : 0u;
++            if (wt_tag < 2u) {
++                s_hd_otag[r][x] = wt_tag;
++                continue;
++            }
++            uint8_t alpha = (win == 3u) ? s_hd_salpha[r][x] : (win == 2u) ? s_hd_aalpha[r][x] : s_hd_balpha[r][x];
++            unsigned fg = (win == 3u) ? s_hd_sfg[r][x] : (win == 2u) ? s_hd_afg[r][x] : s_hd_bfg[r][x];
++            unsigned bg = (win == 3u) ? s_hd_sbg[r][x] : (win == 2u) ? s_hd_abg[r][x] : s_hd_bbg[r][x];
++            if (sh_mode) {
++                unsigned lvl = gvdp_shadow_level(
++                    (a >> 6) & 1u, a >> 7, (b >> 6) & 1u, b >> 7,
++                    (win == 3u) ? fg : s_hd_si[r][x], (win == 3u) ? 1u : so,
++                    (win == 3u) ? spri : s_hd_sh[r][x], s_hd_ss[r][x], s_hd_sl[r][x]);
++                if (lvl == 2u) { fg += 128u; bg += 128u; }
++                else if (lvl == 0u) { fg += 64u; bg += 64u; }
++            }
++            s_hd_otag[r][x] = wt_tag;
++            s_hd_oalpha[r][x] = alpha;
++            s_hd_ofg[r][x] = (uint8_t)fg;
++            s_hd_obg[r][x] = (uint8_t)bg;
++            if (wt_tag == 3u) any_trans_aa = 1;
++        }
++    }
++    /* If transparent AA text (lo==0) sits over background art, produce a clean 1x bg row for xBRZ. */
++    s_hd_has_clean_bg1x = any_trans_aa;
++    if (any_trans_aa) {
++        for (int x = 0; x < w; x++) {
++            int hx = x * (int)S;
++            unsigned a = (s_hd_atag[0][hx] == 3u) ? (s_hd_a[0][hx] & 0x80u) : s_hd_a[0][hx];
++            unsigned b = (s_hd_btag[0][hx] == 3u) ? (s_hd_b[0][hx] & 0x80u) : s_hd_b[0][hx];
++            unsigned so = (s_hd_stag[0][hx] == 3u) ? 0u : s_hd_so[0][hx];
++            unsigned sp = s_hd_si[0][hx], sh_f = s_hd_sh[0][hx] && so;
++            unsigned ah = (a & 0xC0u) == 0xC0u, bh = (b & 0xC0u) == 0xC0u;
++            unsigned px = sh_f ? sp : ah ? (a & 63u) : bh ? (b & 63u) : so ? sp :
++                          (a & 64u) ? (a & 63u) : (b & 64u) ? (b & 63u) : backdrop;
++            if (sh_mode && px < 64u) {
++                unsigned lvl = gvdp_shadow_level((a >> 6) & 1u, a >> 7, (b >> 6) & 1u, b >> 7,
++                                                 sp, so, s_hd_sh[0][hx], s_hd_ss[0][hx], s_hd_sl[0][hx]);
++                if (lvl == 2u) px += 128u;
++                else if (lvl == 0u) px += 64u;
++            }
++            s_hd_bg1x[x] = (uint8_t)px;
++        }
++    }
++    if (moff) {
++        int drawn = 0;
++        if (s_hd_margin_hook) {
++            memset(s_hd_ml, 0, sizeof s_hd_ml);
++            memset(s_hd_mr, 0, sizeof s_hd_mr);
++            drawn = s_hd_margin_hook(s_hd_margin_user, v, line, S, s_hd_margin,
++                                     &s_hd_ml[0][0][0], &s_hd_ml[1][0][0],
++                                     &s_hd_mr[0][0][0], &s_hd_mr[1][0][0], GVDP_HD_MARGW);
++        }
++        for (unsigned r = 0; r < S; r++) {
++            uint8_t *row = out + r * (unsigned)stride;
++            if (!drawn) {                               /* caller paints these black */
++                memset(row, backdrop, (size_t)moff);
++                memset(row + moff + total, backdrop, (size_t)moff);
++                continue;
++            }
++            gvdp_compose_span(row, s_hd_ml[0][r], s_hd_ml[1][r], s_hd_mzero, s_hd_mzero,
++                              s_hd_mzero, s_hd_mzero, s_hd_mzero, moff, backdrop, sh_mode);
++            gvdp_compose_span(row + moff + total, s_hd_mr[0][r], s_hd_mr[1][r], s_hd_mzero,
++                              s_hd_mzero, s_hd_mzero, s_hd_mzero, s_hd_mzero, moff, backdrop, sh_mode);
++        }
++        s_hd_margin_was_drawn = drawn != 0;
++    }
++    return total + 2 * moff;
++}
+diff --git a/runner/video/genesis_vdp.h b/runner/video/genesis_vdp.h
+index 7c7bba1..b31d9f2 100644
+--- a/runner/video/genesis_vdp.h
++++ b/runner/video/genesis_vdp.h
+@@ -304,6 +304,68 @@ int gvdp_compose_captured(const GVDPRasterRow *row, uint8_t *out);
+ void gvdp_evaluate_scanline(GVDP *v, int line);
+ const char *gvdp_plane_implementation(void);
+ 
++/* ---- High-resolution presentation (end of genesis_vdp.c) ---------------------- */
++/* HD tile pack: redrawn 8x8 tiles at 2x/4x/8x, looked up by pattern (or by
++ * 1bpp shape for two-colour font tiles). Presentation only. */
++int      gvdp_hd_load_pack(const char *path);   /* entries loaded, -1 on error */
++void     gvdp_hd_unload(void);
++void     gvdp_hd_set_scale(int scale);          /* 0 = off, 2 or 4             */
++int      gvdp_hd_scale(void);
++unsigned gvdp_hd_tile_count(void);
++/* Render raster line `line` as scale rows of (screen width x scale) palette
++ * indices at out + r*stride. Returns the row width, or 0 when the current
++ * mode is not supported (caller pixel-doubles the 1x row). */
++int      gvdp_render_scanline_hd(GVDP *v, int line, uint8_t *out, int stride);
++
++/* Optional presentation hooks, set by the game (HD frame only; the 1x frame,
++ * collision and status flags never see them). Per HD line:
++ *  - sprite(user, &x, y, size, attr) for every sprite on the line (screen x/y
++ *    of its top-left, SAT size byte, attribute word); non-zero = leave it out of
++ *    the HD frame; it may change x to draw the sprite elsewhere on the line. Either
++ *    way the sprite still counts for the per-line limits at its real position.
++ *  - layers(user, v, line, scale, width, a, b, row_stride) after planes A and B
++ *    (window included in a) are sampled: scale rows of width*scale bytes each,
++ *    row r at a + r*row_stride, byte = priority<<7 | opaque<<6 | palette<<4 |
++ *    colour. The hook may rewrite them; sprites and shadow/highlight are composed
++ *    on top as usual. */
++typedef int  (*GvdpHdSpriteHook)(void *user, int *x, int y, unsigned size, unsigned attr);
++typedef void (*GvdpHdLayerHook)(void *user, const GVDP *v, int line, unsigned scale, int width,
++                                uint8_t *a, uint8_t *b, int row_stride);
++void     gvdp_hd_set_hooks(GvdpHdLayerHook layers, GvdpHdSpriteHook sprite, void *user);
++
++/* Side margins of the HD frame: `px` extra screen pixels (1x) left and right of
++ * the picture, 0 = none (default), at most GVDP_HD_MAX_MARGIN. With a margin,
++ * gvdp_render_scanline_hd returns rows of (width + 2*px) * scale indices with the
++ * picture in the middle. The margin hook is called per HD line after the layer
++ * hook: left_a/left_b/right_a/right_b each hold scale rows of px*scale bytes
++ * (row r at +r*row_stride, cleared, encoding as in the layer hook). Non-zero
++ * return = the margins of this line are composed like planes (backdrop,
++ * shadow/highlight, no sprites) and gvdp_hd_margin_drawn() is 1; otherwise the
++ * caller paints them black. */
++#define GVDP_HD_MAX_MARGIN 48
++typedef int (*GvdpHdMarginHook)(void *user, const GVDP *v, int line, unsigned scale, int margin,
++                                uint8_t *left_a, uint8_t *left_b,
++                                uint8_t *right_a, uint8_t *right_b, int row_stride);
++void     gvdp_hd_set_margin(int px);
++int      gvdp_hd_margin(void);
++void     gvdp_hd_set_margin_hook(GvdpHdMarginHook hook, void *user);
++int      gvdp_hd_margin_drawn(void);            /* for the line rendered last */
++
++/* Per-scanline HD overlay metadata populated by gvdp_render_scanline_hd:
++ *   tag[r][x]: 0 = 1x pixel art (eligible for xBRZ 4x), 1 = 1-bit/full HD tile,
++ *              2 = 8-bit AA text with solid bg (blend bg_idx -> fg_idx by alpha),
++ *              3 = 8-bit AA text with transparent bg (blend underlying -> fg_idx by alpha)
++ *   bg1x_idx[x]: 1x clean background palette index for x in 0..w-1 (with lo==0 AA text omitted). */
++typedef struct GvdpHdOverlay {
++    const uint8_t *tag[4];
++    const uint8_t *alpha[4];
++    const uint8_t *fg_idx[4];
++    const uint8_t *bg_idx[4];
++    const uint8_t *bg1x_idx;
++    int            has_clean_bg1x;
++} GvdpHdOverlay;
++void     gvdp_hd_get_overlay(GvdpHdOverlay *out);
++
+ /* ---- Per-frame raster timing ---------------------------------------------- */
+ /* Called by the scheduler at the start of each scanline; advances the H-int
+  * counter and sets/clears V-int pending at the vblank boundary. Returns a mask
+diff --git a/tests/runtime/genesis_machine_sram_state_test.c b/tests/runtime/genesis_machine_sram_state_test.c
+index b4b7eec..34f2003 100644
+--- a/tests/runtime/genesis_machine_sram_state_test.c
++++ b/tests/runtime/genesis_machine_sram_state_test.c
+@@ -158,6 +158,27 @@ int gvdp_unlimited_sprites(void)
+     return 0;
+ }
+ 
++int gvdp_hd_scale(void)
++{
++    return 0;
++}
++
++int gvdp_hd_margin(void)
++{
++    return 0;
++}
++
++int gvdp_hd_margin_drawn(void)
++{
++    return 0;
++}
++
++int gvdp_render_scanline_hd(GVDP *v, int line, uint8_t *out, int stride)
++{
++    (void)v; (void)line; (void)out; (void)stride;
++    return 0;
++}
++
+ void z80_init(z80 *const state)
+ {
+     (void)state;
