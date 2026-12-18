@@ -26,8 +26,9 @@
 #include <io.h>
 #include <sys/stat.h>
 
-#define APP_NAME   "Advanced Daisenryaku"
-#define ROM_NAME   "ad-tr.md"          /* the save game is named after it: ad-tr.srm */
+#define APP_NAME   "大戰略：德意志電擊作戰"
+#define DATA_DIR   "AdvancedDaisenryaku-ZHTW"
+#define ROM_NAME   "ad-zhtw.md"        /* the save game is named after it: ad-zhtw.srm */
 #define ROM_WANTED "Advanced Daisenryaku - Deutsch Dengeki Sakusen (Japan, Rev A)"
 
 /* ---- Dialogs -------------------------------------------------------------------------------- */
@@ -48,10 +49,10 @@ static int pick_rom(char *out, size_t max)
     memset(&ofn, 0, sizeof ofn);
     out[0] = 0;
     ofn.lStructSize = sizeof ofn;
-    ofn.lpstrFilter = "Mega Drive ROM (*.md;*.bin;*.gen;*.smd)\0*.md;*.bin;*.gen;*.smd\0All files\0*.*\0";
+    ofn.lpstrFilter = "Mega Drive ROM (*.md;*.bin;*.gen;*.smd)\0*.md;*.bin;*.gen;*.smd\0所有檔案 (*.*)\0*.*\0";
     ofn.lpstrFile = out;
     ofn.nMaxFile = (DWORD)max;
-    ofn.lpstrTitle = "Select your ROM of " ROM_WANTED;
+    ofn.lpstrTitle = "請選擇日文原版 ROM：" ROM_WANTED;
     ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
     return GetOpenFileNameA(&ofn) && out[0];
 }
@@ -120,12 +121,19 @@ int main(int argc, char **argv)
     if (!slash) return 1;
     *slash = 0;
 
+    /* Portable mode: if ad-zhtw.md is already next to the launcher, keep saves & settings
+     * in the same folder and start immediately (no %APPDATA%, no ROM picker). */
+    char local_rom[RP_PATH_MAX + 64];
+    snprintf(local_rom, sizeof local_rom, "%s\\" ROM_NAME, dir);
+    int portable = exists(local_rom);
+
     const char *override = getenv("AD_USER_DIR"), *appdata = getenv("APPDATA");
     if (is_absolute(override)) snprintf(data, sizeof data, "%s", override);
-    else if (is_absolute(appdata)) snprintf(data, sizeof data, "%s\\" APP_NAME, appdata);
+    else if (portable) snprintf(data, sizeof data, "%s", dir);
+    else if (is_absolute(appdata)) snprintf(data, sizeof data, "%s\\" DATA_DIR, appdata);
     else return 1;
     if (!mkdirs(data)) {
-        alert("The data folder could not be created.", 0);
+        alert("無法建立遊戲資料夾。", 0);
         return 1;
     }
 
@@ -140,61 +148,66 @@ int main(int argc, char **argv)
         else setvbuf(stderr, NULL, _IONBF, 0);
     }
 
-    snprintf(path, sizeof path, "%s\\translation.bps", dir);
-    size_t patch_len = 0;
-    uint8_t *patch = read_file(path, &patch_len, 16u << 20);
-    Bps b;
-    if (!patch || !bps_open(&b, patch, patch_len)) {
-        alert("The game folder is damaged (translation patch missing). Please download it again.", 0);
-        return 1;
-    }
-
-    snprintf(rom, sizeof rom, "%s\\" ROM_NAME, data);
-    snprintf(source_note, sizeof source_note, "%s\\rom-source.txt", data);
-    if (!rom_is_current(rom, &b)) {
-        /* After an update the patch is a new one: try the ROM picked last time first. */
-        char source[RP_PATH_MAX] = "";
-        int done = 0;
-        const char *env_rom = getenv("AD_ROM");
-        if (env_rom && *env_rom) {
-            done = patch_from(env_rom, patch, patch_len, rom);
-            if (done != 1) { fprintf(stderr, "[launcher] AD_ROM is not usable: %s\n", env_rom); return 1; }
-            snprintf(source, sizeof source, "%s", env_rom);
-        } else {
-            FILE *f = fopen(source_note, "r");
-            if (f) {
-                if (fgets(source, sizeof source, f)) source[strcspn(source, "\r\n")] = 0;
-                else source[0] = 0;
-                fclose(f);
-                if (source[0]) done = patch_from(source, patch, patch_len, rom) == 1;
-            }
-            if (!done && !alert(
-                    "This game needs your own ROM file of the Japanese Mega Drive game\n"
-                    ROM_WANTED ".\n\n"
-                    "It is asked for once. The English translation is applied to a copy in the "
-                    "game's data folder; your file is not changed.\n\nOK: select the ROM file.", 1))
-                return 0;
-            while (!done) {
-                if (!pick_rom(source, sizeof source)) return 0;      /* cancelled */
-                int rc = patch_from(source, patch, patch_len, rom);
-                if (rc == 1) { done = 1; break; }
-                if (rc < 0) {
-                    alert("The ROM could not be prepared (data folder not writable?).", 0);
-                    return 1;
-                }
-                char msg[400];
-                snprintf(msg, sizeof msg,
-                    "This is not the expected ROM.\n\nNeeded: " ROM_WANTED ",\n"
-                    "%u bytes, CRC32 %08X (plain .md/.bin dump, not zipped).\n\nOK: select another file.",
-                    (unsigned)b.source_size, (unsigned)b.source_crc);
-                if (!alert(msg, 1)) return 0;
-            }
+    if (portable) {
+        snprintf(rom, sizeof rom, "%s", local_rom);
+    } else {
+        snprintf(path, sizeof path, "%s\\translation.bps", dir);
+        size_t patch_len = 0;
+        uint8_t *patch = read_file(path, &patch_len, 16u << 20);
+        Bps b;
+        if (!patch || !bps_open(&b, patch, patch_len)) {
+            alert("遊戲資料夾不完整（找不到 translation.bps 補丁檔），請重新下載。", 0);
+            return 1;
         }
-        FILE *f = fopen(source_note, "w");
-        if (f) { fprintf(f, "%s\n", source); fclose(f); }
-        fprintf(stderr, "[launcher] ROM prepared: %s (CRC32 %08X)\n", rom, (unsigned)b.target_crc);
+
+        snprintf(rom, sizeof rom, "%s\\" ROM_NAME, data);
+        snprintf(source_note, sizeof source_note, "%s\\rom-source.txt", data);
+        if (!rom_is_current(rom, &b)) {
+            /* After an update the patch is a new one: try the ROM picked last time first. */
+            char source[RP_PATH_MAX] = "";
+            int done = 0;
+            const char *env_rom = getenv("AD_ROM");
+            if (env_rom && *env_rom) {
+                done = patch_from(env_rom, patch, patch_len, rom);
+                if (done != 1) { fprintf(stderr, "[launcher] AD_ROM is not usable: %s\n", env_rom); return 1; }
+                snprintf(source, sizeof source, "%s", env_rom);
+            } else {
+                FILE *f = fopen(source_note, "r");
+                if (f) {
+                    if (fgets(source, sizeof source, f)) source[strcspn(source, "\r\n")] = 0;
+                    else source[0] = 0;
+                    fclose(f);
+                    if (source[0]) done = patch_from(source, patch, patch_len, rom) == 1;
+                }
+                if (!done && !alert(
+                        "本遊戲需要您自備日文原版 Mega Drive ROM 檔案：\n"
+                        ROM_WANTED "\n\n"
+                        "只需選擇一次，程式會自動套用繁體中文補丁並存至資料夾中，不會修改您的原始檔案。\n\n"
+                        "按「確定」選擇 ROM 檔案。", 1))
+                    return 0;
+                while (!done) {
+                    if (!pick_rom(source, sizeof source)) return 0;      /* cancelled */
+                    int rc = patch_from(source, patch, patch_len, rom);
+                    if (rc == 1) { done = 1; break; }
+                    if (rc < 0) {
+                        alert("無法產生中文版 ROM（請確認資料夾是否有寫入權限）。", 0);
+                        return 1;
+                    }
+                    char msg[512];
+                    snprintf(msg, sizeof msg,
+                        "這不是正確的原版 ROM。\n\n需要版本：" ROM_WANTED "\n"
+                        "檔案大小：%u bytes，CRC32：%08X（請選擇未壓縮的 .md 或 .bin 檔）。\n\n"
+                        "按「確定」重新選擇。",
+                        (unsigned)b.source_size, (unsigned)b.source_crc);
+                    if (!alert(msg, 1)) return 0;
+                }
+            }
+            FILE *f = fopen(source_note, "w");
+            if (f) { fprintf(f, "%s\n", source); fclose(f); }
+            fprintf(stderr, "[launcher] ROM prepared: %s (CRC32 %08X)\n", rom, (unsigned)b.target_crc);
+        }
+        free(patch);
     }
-    free(patch);
 
     /* Controller layout etc.: seeded once, afterwards the player's file. */
     snprintf(path, sizeof path, "%s\\settings.ini", data);
@@ -209,9 +222,7 @@ int main(int argc, char **argv)
     snprintf(path, sizeof path, "%s\\pack.bin", dir);
     int hd = getenv("GENESIS_HD_PACK") != NULL;
     if (!hd && exists(path)) { SetEnvironmentVariableA("GENESIS_HD_PACK", path); hd = 1; }
-    /* 16:9 as tools/run.sh: side margins of 39 screen px with the HD frame (docs/notes/map.md).
-     * Without the HD pack the picture stays 4:3. GENESIS_HD_MARGIN set by the user wins. */
-    if (hd && !getenv("GENESIS_HD_MARGIN")) SetEnvironmentVariableA("GENESIS_HD_MARGIN", "39");
+    if (hd && !getenv("GENESIS_HD_SCALE")) SetEnvironmentVariableA("GENESIS_HD_SCALE", "4");
     if (!SetCurrentDirectoryA(data)) return 1;
 
     char game[RP_PATH_MAX + 64];
@@ -245,7 +256,7 @@ int main(int argc, char **argv)
     fflush(NULL);
     if (!CreateProcessA(game, cmd, NULL, NULL, TRUE, flags, NULL, data, &si, &pi)) {
         fprintf(stderr, "[launcher] CreateProcess failed (%lu): %s\n", (unsigned long)GetLastError(), game);
-        alert("The game could not be started (ADRecomp.exe missing?).", 0);
+        alert("無法啟動遊戲（找不到 ADRecomp.exe？）。", 0);
         return 1;
     }
     WaitForSingleObject(pi.hProcess, INFINITE);
