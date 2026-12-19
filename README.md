@@ -1,54 +1,73 @@
-# Advanced Daisenryaku（大戰略：德意志電擊作戰）繁體中文版
+# Advanced Daisenryaku — 原生重編譯版（繁體中文）
 
-基於 Sega Mega Drive 經典版《アドバンスド大戦略 －ドイツ電撃作戦－》（1991）與開源靜態重編譯專案 `hexporter/advanced-daisenryaku` 規劃的**繁體中文原生遊玩版本**。
+以 1991 年 Mega Drive 日文版《大戰略：德意志電擊作戰》為基礎的非官方繁體中文化專案。以靜態重編譯方式在 Windows 上原生執行，提供完整的繁體中文翻譯，並改善畫面、操作和快轉體驗。
 
-## 設計原則
+macOS 與 Linux 版列入後續規劃。
 
-1. **原汁原味操作**：完全採用手把或鍵盤模擬 MD 手把操作，不改寫成滑鼠驅動的魔改介面。
-2. **清晰耐看的中文字型**：保留 MD 經典介面排版與 `320×224` / HD 4× 像素美感，搭配清晰易讀的繁體中文字型（點陣／黑體評估），避免生硬醜陋的系統字體。
-3. **保留原生重編譯優勢**：沿用靜態重編譯的原生執行效能（敵軍回合自動快轉、16:9 廣角地圖切換、即時語系切換），無須受限於原版 MD 主機的漫長 AI 思考時間。
-4. **純淨版權隔離（BYOR）**：專案不含任何原版遊戲 ROM 或受版權保護素材，執行／建置時由使用者自備日文原版 ROM。
+## 現有版本特色
 
-## 必要原版 ROM 規格
+現有 Windows 版沿用原版 4:3 介面。開發中的 v2.0 將以 16:9 ，重新設計戰術地圖與操作介面。
 
-| 項目 | 規格 |
-|---|---|
-| 遊戲版本 | `Advanced Daisenryaku - Deutsch Dengeki Sakusen (Japan) (Rev A)` |
-| 檔案大小 | `1,048,576 bytes`（1 MiB，未壓縮 `.md` 或 `.bin`） |
-| CRC32 | `E0D5E18A` |
+- 繁體中文介面、單位與武器名稱。 43 關任務簡報，和 93 篇戰果與歷史報告，已全部翻譯為繁體中文。
+- 採用高解析度繁體中文字型與 xBRZ 4× 畫面柔化。
+- 可以在原版標準戰術畫面，也可切換至原本四倍範圍的全景戰術畫面來進行遊戲。
+- 預設敵軍思考加速，及戰鬥畫面倍速自由調整，解決在模擬器中快轉錯過戰鬥畫面的問題。
+- 解決原版遊戲在模擬器中，方向鍵過於敏感，按一格跳兩格的問題。
+- 支援手把及鍵盤操作。
+
+
+## 遊戲畫面
+
+![遊戲截圖 1](docs/screenshots/PIC-1.png)
+*原版的遊戲戰術畫面，採用清晰易讀的繁體中文黑體字，配上 xBRZ 4× 優化的畫面。*
+![遊戲截圖 2](docs/screenshots/PIC-2.png)
+*切換至全景戰術畫面，依舊可以移動部隊發動攻擊，戰場形勢一目了然。*
+![遊戲截圖 3](docs/screenshots/PIC-3.png)
+*部隊列表畫面，全部繁體中文化。*
+![遊戲截圖 4](docs/screenshots/PIC-4.png)
+*原汁原味的戰鬥單位詳細畫面，掛載武器中文化，不會再看不懂了！*
+## 安裝方式
+
+### Windows 可攜版
+
+1. 從 GitHub 的 **Releases** 下載 **Windows 可攜版** ZIP，完整解壓縮到你有寫入權限的資料夾。
+2. 執行 `AdvancedDaisenryaku.exe`。首次啟動時，依畫面提示選取符合下表規格的 **Mega Drive 日文原版 ROM**。
+
+**存檔位置**：存檔在遊戲資料夾內的 `data/`。重新下載或換電腦時，可以把原本的 `data/` 複製到新的遊戲資料夾，接續遊玩。
+
+**移除遊戲**：關閉遊戲後，刪除解壓縮出來的遊戲資料夾即可。想保留進度的話，請先把 `data/` 複製到其他位置。
+
+| 原版 ROM  | 規格                                                                 |
+| ------- | ------------------------------------------------------------------ |
+| 版本      | `Advanced Daisenryaku - Deutsch Dengeki Sakusen (Japan) (Rev A)`   |
+| 格式與大小   | 未壓縮的 `.md` 或 `.bin`，1,048,576 bytes（1 MiB）                         |
+| CRC32   | `E0D5E18A`                                                         |
 | SHA-256 | `47360b90ee077c2df7bb8f8bb6f46bbea25d7e5b1fd975cdf507c1048d80b062` |
 
-> 請勿放入網路流傳的漢化修改版 ROM，靜態重編譯與翻譯管線必須對齊上述日文 Rev A 原版位址。
+## 預設操作
 
-## 目錄規劃
+| 操作 | 鍵盤 | Xbox 配置手把 |
+| --- | --- | --- |
+| 移動游標、選擇項目 | 方向鍵 | 十字鍵 |
+| 確認、選取單位 | `Z` | `A` |
+| 取消、返回 | `X` | `B` |
+| 地圖選單、資訊 | `C` | `X` |
+| Start | `Enter` | 選單鍵（Menu） |
+| 切換近景／拉遠視角 | `F9` | `Y` |
 
-```text
-advanced-daisenryaku-zhtw/
-├── README.md                    # 本專案總覽與快速指南
-├── config.example.env           # 本機 ROM 與工具鏈路徑設定範本
-├── docs/
-│   └── PLAN.md                  # 詳細技術架構分析、中文化難點與分階段實作計畫
-├── reference/
-│   └── advanced-daisenryaku/    # 上游 hexporter/advanced-daisenryaku 原版 clone（唯讀參考）
-├── third_party/                 # 第三方工具鏈（預計放置 mstan/segagenesisrecomp）
-├── roms/                        # 本機原版 ROM 放置區（已加入 .gitignore，不入版控）
-├── assets/
-│   ├── fonts/                   # 繁體中文字型檔（TTF/OTF 像素字型或黑體）與字型授權
-│   └── graphics/                # 中文化圖片圖塊（如開頭副標「德意志電擊作戰」等）
-├── translation/
-│   ├── glossary-zhtw.md         # 繁體中文軍事／兵器／戰役／介面術語統一表
-│   └── zh-tw/                   # 繁體中文翻譯 TOML 檔案（對應上游 translation/<code>/）
-├── src/
-│   ├── recomp-game/             # 遊戲層 C Hook 擴充（zh 語系切換、按鍵設定、8x8 顯示調整等）
-│   └── patches/                 # 針對上游專案或 segagenesisrecomp 的補丁檔
-├── tools/
-│   └── hd/                      # Windows 跨平台字型光柵化與中文化建置腳本
-├── build/                       # 編譯暫存與中間產物（.gitignore）
-└── dist/                        # 最終 Windows 可玩發布包（.gitignore）
-```
+全螢幕時按 `Esc` 可回到視窗。原版的三個正式存檔位置可從遊戲內的記錄選單使用。
 
-## 授權與致謝
+## 專案資料
 
-- 參考上游：`hexporter/advanced-daisenryaku`（PolyForm Noncommercial 1.0.0）
-- 靜態重編譯框架：`mstan/segagenesisrecomp`
-- 本專案為非官方同人中文化與技術研究，僅供個人學習與非商業交流使用。
+- [繁體中文翻譯](translation/zh-tw/) 與[術語表](translation/glossary-zhtw.md)
+- [重編譯程式](src/recomp/)與[框架補丁](src/patches/)
+- [繁中 ROM 與字庫建置腳本](tools/hd/build_zhtw.py)
+
+回報問題時，請附上遊戲版本、劇本名稱、重現步驟和截圖。若與操作有關，也請註明使用鍵盤或手把。
+
+## 原版 ROM 與致謝
+
+本專案為非官方同人作品。原作名稱、ROM 和遊戲素材的相關權利歸各權利人所有。發行包提供補丁，由玩家在本機對自備的日文原版 ROM 套用。發行包未附原版 ROM 或套用補丁後的 ROM。
+
+- 上游靜態重編譯專案。[hexporter/advanced-daisenryaku](https://github.com/hexporter/advanced-daisenryaku)
+- 靜態重編譯框架。[mstan/segagenesisrecomp](https://github.com/mstan/segagenesisrecomp)

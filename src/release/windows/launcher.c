@@ -7,7 +7,7 @@
  * ADRecomp.exe with that folder as the place for save games and settings, waits for it and
  * returns its exit code.
  *
- *   data folder  %APPDATA%\Advanced Daisenryaku   (AD_USER_DIR overrides)
+ *   data folder  data\ beside the launcher   (AD_USER_DIR overrides)
  *   AD_ROM       path of the JP ROM, instead of the file dialog (tests)
  *   arguments    are passed on to the game (e.g. --max-frames 600)
  *
@@ -27,7 +27,7 @@
 #include <sys/stat.h>
 
 #define APP_NAME   "大戰略：德意志電擊作戰"
-#define DATA_DIR   "AdvancedDaisenryaku-ZHTW"
+#define DATA_DIR   "data"
 #define ROM_NAME   "ad-zhtw.md"        /* the save game is named after it: ad-zhtw.srm */
 #define ROM_WANTED "Advanced Daisenryaku - Deutsch Dengeki Sakusen (Japan, Rev A)"
 
@@ -127,11 +127,10 @@ int main(int argc, char **argv)
     snprintf(local_rom, sizeof local_rom, "%s\\" ROM_NAME, dir);
     int portable = exists(local_rom);
 
-    const char *override = getenv("AD_USER_DIR"), *appdata = getenv("APPDATA");
+    const char *override = getenv("AD_USER_DIR");
     if (is_absolute(override)) snprintf(data, sizeof data, "%s", override);
     else if (portable) snprintf(data, sizeof data, "%s", dir);
-    else if (is_absolute(appdata)) snprintf(data, sizeof data, "%s\\" DATA_DIR, appdata);
-    else return 1;
+    else snprintf(data, sizeof data, "%s\\" DATA_DIR, dir);
     if (!mkdirs(data)) {
         alert("無法建立遊戲資料夾。", 0);
         return 1;

@@ -155,7 +155,7 @@ void ad_record_vint(void)
             s_rec_w = g_hd_frame_w;      /* 1280, or wider with side margins (GENESIS_HD_MARGIN) */
             rec_start();
         }
-        else fprintf(stderr, "[REC] needs the HD frame (F10)\n");
+        else fprintf(stderr, "[REC] needs the HD frame\n");
     }
     l3_down = l3;
     if (!s_video || !g_hd_frame_request || g_hd_frame_w != REC_W || g_hd_frame_h != REC_H) return;

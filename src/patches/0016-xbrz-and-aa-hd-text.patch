@@ -233,7 +233,7 @@ index 1290d52..9fb67a2 100644
              g_m68ki_bad_pc = g_cpu.PC; return M68KI_HALT_GUARD;
          }
 diff --git a/runner/main.c b/runner/main.c
-index 60a0cce..686ce63 100644
+index 60a0cce..7eb224f 100644
 --- a/runner/main.c
 +++ b/runner/main.c
 @@ -231,6 +231,10 @@ static uint32_t *s_framebuf = s_native_storage; /* ARGB8888 */
@@ -241,8 +241,8 @@ index 60a0cce..686ce63 100644
  static SDL_Renderer *s_video_renderer;
  static SDL_Texture **s_video_texture;
 +/* HD tile-pack presentation (video/genesis_vdp.c): GENESIS_HD_PACK=<pack>,
-+ * GENESIS_HD_SCALE=2|4 (default 4). F10 toggles between HD and the original. */
-+static int s_hd_on, s_hd_available;
++ * GENESIS_HD_SCALE=2|4 (default 4). */
++static int s_hd_on;
 +static SDL_Texture *s_hd_texture;
  
  /* â”€â”€ Present-time screen-color LUT (verified-enhancement video) â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
@@ -332,7 +332,7 @@ index 60a0cce..686ce63 100644
 +        } else if (scale && *scale) {
 +            gvdp_hd_set_scale(sc);   /* no pack: pixel-doubled, for tests */
 +        }
-+        s_hd_available = s_hd_on = gvdp_hd_scale() != 0;
++        s_hd_on = gvdp_hd_scale() != 0;
 +        if (s_hd_on) win_flags |= SDL_WINDOW_ALLOW_HIGHDPI;
 +        /* GENESIS_HD_MARGIN=<px>: side margins of the HD frame in screen pixels
 +         * (39 = 16:9 for a 320x224 picture); the game may draw into them. */
@@ -378,19 +378,7 @@ index 60a0cce..686ce63 100644
  #endif
  
                  /* Fullscreen toggle: F11, Alt+Enter, or Cmd/Ctrl+F.
-@@ -3619,6 +3694,11 @@ session_begin:;
-                 /* [SND-TRACE] F12 = dump the sound-command lifecycle ring AND
-                  * the [CHIP-TRACE] FM/PSG register-write stream, coincidentally
-                  * so the two snapshots line up for native-vs-oracle A/B. */
-+                if (ev.key.keysym.sym == SDLK_F10 && !ev.key.repeat && s_hd_available) {
-+                    s_hd_on = !s_hd_on;
-+                    fprintf(stderr, "[HD] %s\n", s_hd_on ? "on" : "off (original graphics)");
-+                    continue;
-+                }
-                 if (ev.key.keysym.sym == SDLK_F12) {
-                     /* chip_ring = shared stream (both builds); snd_ring = own only. */
-                     { extern void chip_trace_dump(const char *path); chip_trace_dump("chip_ring.txt"); }
-@@ -3658,9 +3738,9 @@ session_begin:;
+@@ -3658,9 +3733,9 @@ session_begin:;
          input_set_gameplay_blocked(recomp_runtime_ui_is_open(s_runtime_ui.ui));
  #endif
  
@@ -403,7 +391,7 @@ index 60a0cce..686ce63 100644
          {
              int save_slot = gamepad_consume_quicksave();
              int load_slot = gamepad_consume_quickload();
-@@ -3680,6 +3760,7 @@ session_begin:;
+@@ -3680,6 +3755,7 @@ session_begin:;
                  else runner_load_state_file(slot_name);
              }
          }
@@ -411,7 +399,7 @@ index 60a0cce..686ce63 100644
  
          /* Tab OR controller Back = hold for turbo */
          { const Uint8 *ks = SDL_GetKeyboardState(NULL);
-@@ -3690,7 +3771,30 @@ session_begin:;
+@@ -3690,7 +3766,30 @@ session_begin:;
  #if GENESIS_HAS_RECOMP_NET
            if (genesis_netplay_active()) turbo = 0;
  #endif
@@ -443,7 +431,7 @@ index 60a0cce..686ce63 100644
  
  #if GENESIS_HAS_RECOMP_NET
          if (genesis_netplay_active()) {
-@@ -3947,9 +4051,16 @@ session_begin:;
+@@ -3947,9 +4046,16 @@ session_begin:;
           * WAV capture lives inside audio_flush â€” keep flushing while a WAV
           * is being recorded so --wav works with --turbo for headless
           * paired captures. */
@@ -463,7 +451,7 @@ index 60a0cce..686ce63 100644
                          (const int16_t *)s_fm_accum, s_fm_count,
                          (const int16_t *)s_psg_accum, s_psg_count); }
  
-@@ -4063,10 +4174,19 @@ session_begin:;
+@@ -4063,10 +4169,19 @@ session_begin:;
              runner_sram_autosave_tick(frame_num);
  
          FRAME_PHASE(5);
@@ -484,7 +472,7 @@ index 60a0cce..686ce63 100644
          const uint32_t *present_src = s_framebuf;
  #if RECOMP_LAUNCHER
          if (!g_game_spec.video && s_runtime_ui.view_mode == RECOMP_RUNTIME_UI_VIEW_ADAPTIVE
-@@ -4188,6 +4308,25 @@ session_begin:;
+@@ -4188,6 +4303,25 @@ session_begin:;
              }
              peer_view_was_active = peer_view_is_active;
          }
@@ -510,7 +498,7 @@ index 60a0cce..686ce63 100644
          SDL_RenderCopy(renderer, frame_texture, &src, NULL);
  #if GENESIS_HAS_RECOMP_NET
          /* Process the peer INPUT and emit our CONFIRM before the blocking
-@@ -4289,7 +4428,7 @@ session_begin:;
+@@ -4289,7 +4423,7 @@ session_begin:;
              (void)genesis_netplay_poll_admit();
  #endif
  
