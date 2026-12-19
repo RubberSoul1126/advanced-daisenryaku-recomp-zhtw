@@ -14,6 +14,7 @@ assets/fonts/*.otf
 *.bin
 *.md
 !README.md
+!NOTICE.md
 !docs/**/*.md
 !translation/**/*.md
 *.gen
