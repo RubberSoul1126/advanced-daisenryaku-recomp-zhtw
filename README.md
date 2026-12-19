@@ -6,26 +6,29 @@ macOS 與 Linux 版列入後續規劃。
 
 ## 現有版本特色
 
-現有 Windows 版沿用原版 4:3 介面。開發中的 v2.0 將以 16:9 ，重新設計戰術地圖與操作介面。
+現有 Windows 版沿用原版 4:3 介面。開發中的 v2.0 將以 16:9，重新設計戰術地圖與操作介面。
 
-- 繁體中文介面、單位與武器名稱。 43 關任務簡報，和 93 篇戰果與歷史報告，已全部翻譯為繁體中文。
-- 採用高解析度繁體中文字型與 xBRZ 4× 畫面柔化。
+- 繁體中文介面、單位與武器名稱。43 關任務簡報，和 93 篇戰果與歷史報告，已全部翻譯為繁體中文。
+- 採用高解析度繁體中文字型與 xBR 4× 畫面柔化。
 - 可以在原版標準戰術畫面，也可切換至原本四倍範圍的全景戰術畫面來進行遊戲。
 - 預設敵軍思考加速，及戰鬥畫面倍速自由調整，解決在模擬器中快轉錯過戰鬥畫面的問題。
 - 解決原版遊戲在模擬器中，方向鍵過於敏感，按一格跳兩格的問題。
 - 支援手把及鍵盤操作。
 
-
 ## 遊戲畫面
 
 ![遊戲截圖 1](docs/screenshots/PIC-1.png)
-*原版的遊戲戰術畫面，採用清晰易讀的繁體中文黑體字，配上 xBRZ 4× 優化的畫面。*
+*原版的遊戲戰術畫面，採用清晰易讀的繁體中文黑體字，配上 xBR 4× 優化的畫面。*
+
 ![遊戲截圖 2](docs/screenshots/PIC-2.png)
 *切換至全景戰術畫面，依舊可以移動部隊發動攻擊，戰場形勢一目了然。*
+
 ![遊戲截圖 3](docs/screenshots/PIC-3.png)
 *部隊列表畫面，全部繁體中文化。*
+
 ![遊戲截圖 4](docs/screenshots/PIC-4.png)
 *原汁原味的戰鬥單位詳細畫面，掛載武器中文化，不會再看不懂了！*
+
 ## 安裝方式
 
 ### Windows 可攜版
@@ -65,9 +68,14 @@ macOS 與 Linux 版列入後續規劃。
 
 回報問題時，請附上遊戲版本、劇本名稱、重現步驟和截圖。若與操作有關，也請註明使用鍵盤或手把。
 
-## 原版 ROM 與致謝
 
-本專案為非官方同人作品。原作名稱、ROM 和遊戲素材的相關權利歸各權利人所有。發行包提供補丁，由玩家在本機對自備的日文原版 ROM 套用。發行包未附原版 ROM 或套用補丁後的 ROM。
+## 原版 ROM、授權與致謝
 
-- 上游靜態重編譯專案。[hexporter/advanced-daisenryaku](https://github.com/hexporter/advanced-daisenryaku)
-- 靜態重編譯框架。[mstan/segagenesisrecomp](https://github.com/mstan/segagenesisrecomp)
+本專案為非官方繁體中文衍生改版，遵循上游專案之 **PolyForm Noncommercial 1.0.0** 授權條款（禁止商業用途），詳見 `LICENSE` 與 `NOTICE.md`。原作名稱、ROM 和遊戲素材的相關權利歸各權利人所有；本專案與原作權利人及上游作者無關。
+
+發行包提供補丁，由玩家在本機對自備的日文原版 ROM 套用，未附原版 ROM 或套用補丁後的 ROM。
+
+- 上游靜態重編譯專案：[hexporter/advanced-daisenryaku](https://github.com/hexporter/advanced-daisenryaku)
+- 靜態重編譯框架：[mstan/segagenesisrecomp](https://github.com/mstan/segagenesisrecomp)
+- 畫面縮放：xBR 4× 移植自 Josep del Rio 的 xBRjs（MIT），演算法原作者為 Hyllian（授權原文見 `LICENSE-xBR.txt`）。
+- 高解析度繁體中文字型：採用 Google 思源黑體／思源宋體（Noto Sans / Serif CJK TC），依 SIL Open Font License (OFL) 1.1 授權使用。
