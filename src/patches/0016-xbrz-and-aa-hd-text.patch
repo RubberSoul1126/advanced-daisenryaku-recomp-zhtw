@@ -661,7 +661,7 @@ index 5a57082..ee2716c 100644
      uint32_t sram_end;                  /* inclusive end address              */
      uint32_t sram_size;                 /* bytes spanned (0 = none)           */
 diff --git a/runner/video/genesis_machine.c b/runner/video/genesis_machine.c
-index bfbe22d..949053c 100644
+index bfbe22d..416001b 100644
 --- a/runner/video/genesis_machine.c
 +++ b/runner/video/genesis_machine.c
 @@ -518,6 +518,159 @@ void genesis_indexed_sink_adapter(void *ctx,int line,const uint32_t *argb,int wi
@@ -678,13 +678,13 @@ index bfbe22d..949053c 100644
 +    s_hd_margin_argb = hook; s_hd_margin_argb_user = user;
 +}
 +
-+#ifdef AD_ENABLE_XBRZ
-+extern void ad_xbrz_scale(int factor, const uint32_t *src, uint32_t *dst, int w, int h);
++#ifdef AD_ENABLE_XBR
++extern void ad_xbr_scale4x(const uint32_t *src, uint32_t *dst, int w, int h);
 +extern int  ad_mapzoom_active(void);
 +#endif
 +
 +static uint32_t s_hd_src1x[GVDP_MAX_HEIGHT * GVDP_MAX_WIDTH];
-+static uint32_t s_hd_xbrz[GENESIS_HD_ROWS * (GVDP_MAX_WIDTH * 4)];
++static uint32_t s_hd_xbr[GENESIS_HD_ROWS * (GVDP_MAX_WIDTH * 4)];
 +static uint8_t  s_hd_f_tag[GENESIS_HD_ROWS][GVDP_MAX_WIDTH * 4];
 +static uint8_t  s_hd_f_alpha[GENESIS_HD_ROWS][GVDP_MAX_WIDTH * 4];
 +static uint32_t s_hd_f_fg[GENESIS_HD_ROWS][GVDP_MAX_WIDTH * 4];
@@ -761,7 +761,7 @@ index bfbe22d..949053c 100644
 +        } else {
 +            for (int x = 0; x < width1x; x++) s1[x] = s_cram_argb[idx1x[x]];
 +        }
-+#ifdef AD_ENABLE_XBRZ
++#ifdef AD_ENABLE_XBR
 +        s_hd_f_zoom[line] = (uint8_t)((margins_drawn || (ad_mapzoom_active() && line >= 8 && line < 168)) ? 1 : 0);
 +#else
 +        s_hd_f_zoom[line] = (uint8_t)(margins_drawn ? 1 : 0);
@@ -774,7 +774,7 @@ index bfbe22d..949053c 100644
 +    g_hd_frame_h = (line + 1) * S;
 +}
 +
-+/* Finalize HD frame: run xBRZ 4x on non-HD base pixel art, then composite 8-bit AA HD text on top. */
++/* Finalize HD frame: run xBR 4x on non-HD base pixel art, then composite 8-bit AA HD text on top. */
 +static void hd_frame_finish(int active_h)
 +{
 +    int S = gvdp_hd_scale();
@@ -783,16 +783,16 @@ index bfbe22d..949053c 100644
 +    int w1x = s_hd_f_w1x;
 +    int w_hd = w1x * S;
 +    int moff = s_hd_f_moff;
-+    int use_xbrz = 0;
-+#ifdef AD_ENABLE_XBRZ
++    int use_xbr = 0;
++#ifdef AD_ENABLE_XBR
 +    if (S == 4) {
 +        int any_non_zoom = 0;
 +        for (int line = 0; line < active_h; line++) {
 +            if (!s_hd_f_zoom[line]) { any_non_zoom = 1; break; }
 +        }
 +        if (any_non_zoom) {
-+            ad_xbrz_scale(4, s_hd_src1x, s_hd_xbrz, w1x, active_h);
-+            use_xbrz = 1;
++            ad_xbr_scale4x(s_hd_src1x, s_hd_xbr, w1x, active_h);
++            use_xbr = 1;
 +        }
 +    }
 +#endif
@@ -801,7 +801,7 @@ index bfbe22d..949053c 100644
 +        for (int r = 0; r < S; r++) {
 +            int y = line * S + r;
 +            uint32_t *dst = g_hd_frame + (size_t)y * GENESIS_HD_STRIDE + moff;
-+            const uint32_t *xb = use_xbrz ? (s_hd_xbrz + (size_t)y * (size_t)w_hd) : NULL;
++            const uint32_t *xb = use_xbr ? (s_hd_xbr + (size_t)y * (size_t)w_hd) : NULL;
 +            const uint8_t *tag = s_hd_f_tag[y];
 +            const uint8_t *alpha = s_hd_f_alpha[y];
 +            const uint32_t *fg = s_hd_f_fg[y];
@@ -882,7 +882,7 @@ index 117cb28..46d4558 100644
 +
  #endif /* GENESIS_MACHINE_H */
 diff --git a/runner/video/genesis_vdp.c b/runner/video/genesis_vdp.c
-index fcb7b0e..ba54d03 100644
+index fcb7b0e..dbbe4da 100644
 --- a/runner/video/genesis_vdp.c
 +++ b/runner/video/genesis_vdp.c
 @@ -31,6 +31,8 @@ static inline void gvdp_hd_emit(unsigned layer,unsigned x,unsigned count,uint32_
@@ -1459,7 +1459,7 @@ index fcb7b0e..ba54d03 100644
 +    return 0;
 +}
 +
-+/* Per-layer HD hit & 8-bit AA text buffers (for xBRZ 4x + smooth AA compositing). */
++/* Per-layer HD hit & 8-bit AA text buffers (for xBR 4x + smooth AA compositing). */
 +static uint8_t s_hd_atag[GVDP_HD_MAX_SCALE][GVDP_HD_MAXW];
 +static uint8_t s_hd_aalpha[GVDP_HD_MAX_SCALE][GVDP_HD_MAXW];
 +static uint8_t s_hd_afg[GVDP_HD_MAX_SCALE][GVDP_HD_MAXW];
@@ -2407,7 +2407,7 @@ index fcb7b0e..ba54d03 100644
 +            if (wt_tag == 3u) any_trans_aa = 1;
 +        }
 +    }
-+    /* If transparent AA text (lo==0) sits over background art, produce a clean 1x bg row for xBRZ. */
++    /* If transparent AA text (lo==0) sits over background art, produce a clean 1x bg row for xBR. */
 +    s_hd_has_clean_bg1x = any_trans_aa;
 +    if (any_trans_aa) {
 +        for (int x = 0; x < w; x++) {
@@ -2454,7 +2454,7 @@ index fcb7b0e..ba54d03 100644
 +    return total + 2 * moff;
 +}
 diff --git a/runner/video/genesis_vdp.h b/runner/video/genesis_vdp.h
-index 7c7bba1..b31d9f2 100644
+index 7c7bba1..64b6439 100644
 --- a/runner/video/genesis_vdp.h
 +++ b/runner/video/genesis_vdp.h
 @@ -304,6 +304,68 @@ int gvdp_compose_captured(const GVDPRasterRow *row, uint8_t *out);
@@ -2509,7 +2509,7 @@ index 7c7bba1..b31d9f2 100644
 +int      gvdp_hd_margin_drawn(void);            /* for the line rendered last */
 +
 +/* Per-scanline HD overlay metadata populated by gvdp_render_scanline_hd:
-+ *   tag[r][x]: 0 = 1x pixel art (eligible for xBRZ 4x), 1 = 1-bit/full HD tile,
++ *   tag[r][x]: 0 = 1x pixel art (eligible for xBR 4x), 1 = 1-bit/full HD tile,
 + *              2 = 8-bit AA text with solid bg (blend bg_idx -> fg_idx by alpha),
 + *              3 = 8-bit AA text with transparent bg (blend underlying -> fg_idx by alpha)
 + *   bg1x_idx[x]: 1x clean background palette index for x in 0..w-1 (with lo==0 AA text omitted). */
