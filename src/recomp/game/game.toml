@@ -113,6 +113,24 @@ kind = "game_hook"
 addr = 0x0051A2
 kind = "game_hook"
 
+# Direction taps: after both pads have been read and before the list's repeat timer.
+[[widescreen_site]]
+addr = 0x005114
+kind = "game_hook"
+
+[[widescreen_site]]
+addr = 0x007E3E
+kind = "game_hook"
+
+[[widescreen_site]]
+addr = 0x008822
+kind = "game_hook"
+
+# Unload placement reads left/right once every seven frames.
+[[widescreen_site]]
+addr = 0x00C592
+kind = "game_hook"
+
 # Sound commands (ad_spec.c, docs/notes/sound.md "Lost commands"): $00857E move.b d0,$A01C0A,
 # $008584 bus released.
 [[widescreen_site]]

@@ -1,8 +1,158 @@
+diff --git a/runner/audio.c b/runner/audio.c
+index ef618a4..d46e852 100644
+--- a/runner/audio.c
++++ b/runner/audio.c
+@@ -33,7 +33,10 @@ void audio_set_master_volume(int pct)
+ }
+ 
+ static SDL_AudioDeviceID s_dev = 0;
+-static int               s_playback_enabled = 0;
++static int               s_playback_rate = 0;
++/* Keep partial sample groups across emulated frames at 2x and 4x. */
++static size_t s_speed_group_size;
++static int32_t s_speed_left, s_speed_right;
+ 
+ /* DRC bridge state. Producer (rab_push) runs on the emulation/main thread inside
+  * audio_flush under SDL_LockAudioDevice; consumer (rab_pull) runs on the SDL
+@@ -197,7 +200,9 @@ int audio_init(int psg_sample_rate)
+         return -1;
+     }
+     s_bridge_ready   = 1;
+-    s_playback_enabled = 1;
++    s_playback_rate = 1;
++    s_speed_group_size = 0;
++    s_speed_left = s_speed_right = 0;
+     s_prev_underruns = 0;
+     s_perf_freq = SDL_GetPerformanceFrequency();
+     s_callback_peak_us = 0;
+@@ -231,7 +236,7 @@ void audio_close(void)
+         SDL_CloseAudioDevice(s_dev);
+         s_dev = 0;
+         rab_free(&s_bridge);
+-        s_playback_enabled = 0;
++        s_playback_rate = 0;
+     }
+     if (s_buffer_trace && s_perf_freq) {
+         uint64_t blocks = s_prepared_blocks + s_legacy_blocks;
+@@ -258,33 +263,41 @@ void audio_close(void)
+ 
+ void audio_set_playback_enabled(int enabled)
+ {
+-    enabled = enabled != 0;
+-    if (s_dev == 0 || enabled == s_playback_enabled)
++    audio_set_playback_rate(enabled != 0);
++}
++
++void audio_set_playback_rate(int rate)
++{
++    if (s_dev == 0 || rate == s_playback_rate)
+         return;
++    int was_playing = s_playback_rate != 0;
+ 
+     /* Pausing waits for an in-flight callback. Reset under the device lock so
+      * neither the producer nor consumer can retain pre-turbo samples. Without
+      * this, the bridge's stall-concealment loop audibly repeats the final
+      * normal-speed waveform for the duration of turbo. */
+-    if (!enabled)
++    if (!rate)
+         SDL_PauseAudioDevice(s_dev, 1);
+ 
+-    SDL_LockAudioDevice(s_dev);
+-    rab_reset(&s_bridge);
+-    s_prev_underruns = 0;
+-    s_last_flush_pc = 0;
+-    SDL_UnlockAudioDevice(s_dev);
+-
+-    s_playback_enabled = enabled;
+-    if (enabled)
++    s_playback_rate = rate;
++    audio_discard_playback();
++    if (rate && !was_playing)
+         SDL_PauseAudioDevice(s_dev, 0);
+ }
++
+ void audio_discard_playback(void)
+ {
+     if (!s_dev) return;
+     SDL_LockAudioDevice(s_dev);
+-    rab_reset(&s_bridge); s_prev_underruns=0; s_last_flush_pc=0;
++    rab_reset(&s_bridge);
++    /* Accelerated battles need a short prime, not the cold-start cushion. */
++    if (s_playback_rate > 1)
++        s_bridge.prime_ms = s_bridge.cfg.target_ms;
++    s_prev_underruns = 0;
++    s_last_flush_pc = 0;
+     SDL_UnlockAudioDevice(s_dev);
++    s_speed_group_size = 0;
++    s_speed_left = s_speed_right = 0;
+ }
+ 
+ void audio_flush(uint32_t wall_frame, int realtime,
+@@ -370,12 +383,29 @@ void audio_flush(uint32_t wall_frame, int realtime,
+      * replace the old ±0.5% nearest-neighbor servo and the >8-frame hard drop
+      * (every one of which was a discard = a click/crackle). */
+     if (realtime && s_bridge_ready) {
++        size_t delivery_frames = psg_frames;
++        if (s_playback_rate > 1) {
++            /* Compact the speaker mix by averaging sample groups before the
++             * bridge's band-limited conversion to the device rate. */
++            delivery_frames = 0;
++            for (size_t i = 0; i < psg_frames; ++i) {
++                s_speed_left += s_out[i * 2];
++                s_speed_right += s_out[i * 2 + 1];
++                if (++s_speed_group_size == (size_t)s_playback_rate) {
++                    s_out[delivery_frames * 2] = (int16_t)(s_speed_left / s_playback_rate);
++                    s_out[delivery_frames * 2 + 1] = (int16_t)(s_speed_right / s_playback_rate);
++                    ++delivery_frames;
++                    s_speed_group_size = 0;
++                    s_speed_left = s_speed_right = 0;
++                }
++            }
++        }
+         Uint64 prepare_begin = s_buffer_trace ? SDL_GetPerformanceCounter() : 0;
+-        if (s_playback_enabled) {
+-            for (size_t i = 0; i < psg_frames * 2; ++i)
++        if (s_playback_rate) {
++            for (size_t i = 0; i < delivery_frames * 2; ++i)
+                 s_prepared[i] = (float)s_out[i] * (1.0f / 32768.0f);
+         }
+-        if (s_buffer_trace && s_playback_enabled)
++        if (s_buffer_trace && s_playback_rate)
+             s_prepare_ticks += SDL_GetPerformanceCounter() - prepare_begin;
+         Uint64 begin = SDL_GetPerformanceCounter();
+         SDL_LockAudioDevice(s_dev);
+@@ -389,10 +419,10 @@ void audio_flush(uint32_t wall_frame, int realtime,
+         s_host_timing.conceal_events = s_bridge.stats.stretch_events;
+         s_host_timing.concealed_frames = s_bridge.stats.stretch_frames;
+         s_host_timing.fill_us = (uint32_t)(rab_fill_ms(&s_bridge) * 1000.0);
+-        if (s_playback_enabled) {
++        if (s_playback_rate && delivery_frames) {
+             Uint64 publish_begin = s_buffer_trace ? SDL_GetPerformanceCounter() : 0;
+-            int prepared = rab_try_push_prepared(&s_bridge, s_prepared, (int)psg_frames);
+-            if (!prepared) rab_push(&s_bridge, s_out, (int)psg_frames);
++            int prepared = rab_try_push_prepared(&s_bridge, s_prepared, (int)delivery_frames);
++            if (!prepared) rab_push(&s_bridge, s_out, (int)delivery_frames);
+             if (s_buffer_trace) {
+                 Uint64 ended = SDL_GetPerformanceCounter();
+                 Uint64 ticks = ended - publish_begin;
+diff --git a/runner/audio.h b/runner/audio.h
+index 2b364c8..4fd80e6 100644
+--- a/runner/audio.h
++++ b/runner/audio.h
+@@ -24,6 +24,8 @@ void audio_set_master_volume(int pct);
+  * state, so turbo is silent and normal-speed playback resumes cleanly. WAV
+  * capture is independent and remains active. */
+ void audio_set_playback_enabled(int enabled);
++/* Speaker playback rate. 0 pauses, 1 plays normally, and 2 or 4 plays faster. */
++void audio_set_playback_rate(int rate);
+ /* Discard device/DRC samples from the timeline abandoned by a quickload. */
+ void audio_discard_playback(void);
+ 
 diff --git a/runner/game_spec.h b/runner/game_spec.h
-index a135a9b..784a75f 100644
+index a135a9b..e3fef5e 100644
 --- a/runner/game_spec.h
 +++ b/runner/game_spec.h
-@@ -303,3 +303,11 @@ typedef struct GameSpec {
+@@ -303,3 +303,15 @@ typedef struct GameSpec {
   * link time; game-specific implementation belongs in the game repository.
   */
  extern const GameSpec g_game_spec;
@@ -14,6 +164,10 @@ index a135a9b..784a75f 100644
 + * GENESIS_FF_MAX, with the same exclusions (turbo, netplay, measurement).
 + */
 +extern volatile double g_game_ff_request;
++
++/* Game audio during automatic fast-forward: -1 mutes immediately, 0 uses the
++ * runner default, 1 allows playback at the supported battle speeds. */
++extern int g_game_ff_audio;
 diff --git a/runner/gamepad.c b/runner/gamepad.c
 index 24e04ef..cf2fc72 100644
 --- a/runner/gamepad.c
@@ -79,7 +233,7 @@ index 1290d52..9fb67a2 100644
              g_m68ki_bad_pc = g_cpu.PC; return M68KI_HALT_GUARD;
          }
 diff --git a/runner/main.c b/runner/main.c
-index 60a0cce..9ddc598 100644
+index 60a0cce..686ce63 100644
 --- a/runner/main.c
 +++ b/runner/main.c
 @@ -231,6 +231,10 @@ static uint32_t *s_framebuf = s_native_storage; /* ARGB8888 */
@@ -134,16 +288,17 @@ index 60a0cce..9ddc598 100644
      else
          fprintf(stderr, "[SCREENSHOT] failed to write %s\n", resolved);
      return ok;
-@@ -2421,6 +2443,8 @@ static void replay_view(GenesisReplayView *v,int apply)
+@@ -2421,6 +2443,9 @@ static void replay_view(GenesisReplayView *v,int apply)
      }
  }
  
 +volatile double g_game_ff_request = 0.0;   /* game_spec.h */
++int g_game_ff_audio = 0;
 +
  int main(int argc, char *argv[])
  {
      init_exe_dir(argv[0]);
-@@ -2952,6 +2976,15 @@ int main(int argc, char *argv[])
+@@ -2952,6 +2977,15 @@ int main(int argc, char *argv[])
      /* --- SDL init ---
       * GAMECONTROLLER enables XInput (Xbox pads) and HID gamepads via SDL's
       * controller database. Init is non-fatal if no controller is attached. */
@@ -159,7 +314,7 @@ index 60a0cce..9ddc598 100644
      if (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_AUDIO | SDL_INIT_EVENTS
                   | SDL_INIT_GAMECONTROLLER) != 0) {
          fprintf(stderr, "SDL_Init: %s\n", SDL_GetError());
-@@ -3005,6 +3038,34 @@ int main(int argc, char *argv[])
+@@ -3005,6 +3039,34 @@ int main(int argc, char *argv[])
      int test_hidden = getenv("LNG_SCRIPT") && getenv("LNG_TEST_HIDDEN");
      Uint32 win_flags = ((benchmark_frames || test_hidden) ? SDL_WINDOW_HIDDEN : SDL_WINDOW_SHOWN)
                       | SDL_WINDOW_RESIZABLE | SDL_WINDOW_ALLOW_HIGHDPI;
@@ -194,7 +349,7 @@ index 60a0cce..9ddc598 100644
      /* Launcher tri-state: 1 = borderless (desktop resolution, letterboxed by
       * SDL_RenderSetLogicalSize), 2 = exclusive (real mode change). */
      if (!benchmark_frames) {
-@@ -3460,6 +3521,12 @@ session_begin:;
+@@ -3460,6 +3522,12 @@ session_begin:;
      int running = 1;
      int window_close_requested = 0;
      int turbo   = start_turbo;   /* F5 toggles turbo (uncapped frame rate, no audio) */
@@ -207,7 +362,7 @@ index 60a0cce..9ddc598 100644
      uint32_t prev_overlay_pad = 0;
      genesis_local_states_configure(*s_data_dir?s_data_dir:s_exe_dir, g_app_config.rewind_enabled &&
                                     (!g_game_spec.state_unavailable_reason ||
-@@ -3566,7 +3633,14 @@ session_begin:;
+@@ -3566,7 +3634,14 @@ session_begin:;
                      overlay_request = 1; continue;
                  }
  #if !RECOMP_LAUNCHER
@@ -223,7 +378,7 @@ index 60a0cce..9ddc598 100644
  #endif
  
                  /* Fullscreen toggle: F11, Alt+Enter, or Cmd/Ctrl+F.
-@@ -3619,6 +3693,11 @@ session_begin:;
+@@ -3619,6 +3694,11 @@ session_begin:;
                  /* [SND-TRACE] F12 = dump the sound-command lifecycle ring AND
                   * the [CHIP-TRACE] FM/PSG register-write stream, coincidentally
                   * so the two snapshots line up for native-vs-oracle A/B. */
@@ -235,7 +390,7 @@ index 60a0cce..9ddc598 100644
                  if (ev.key.keysym.sym == SDLK_F12) {
                      /* chip_ring = shared stream (both builds); snd_ring = own only. */
                      { extern void chip_trace_dump(const char *path); chip_trace_dump("chip_ring.txt"); }
-@@ -3658,9 +3737,9 @@ session_begin:;
+@@ -3658,9 +3738,9 @@ session_begin:;
          input_set_gameplay_blocked(recomp_runtime_ui_is_open(s_runtime_ui.ui));
  #endif
  
@@ -248,7 +403,7 @@ index 60a0cce..9ddc598 100644
          {
              int save_slot = gamepad_consume_quicksave();
              int load_slot = gamepad_consume_quickload();
-@@ -3680,6 +3759,7 @@ session_begin:;
+@@ -3680,6 +3760,7 @@ session_begin:;
                  else runner_load_state_file(slot_name);
              }
          }
@@ -256,7 +411,7 @@ index 60a0cce..9ddc598 100644
  
          /* Tab OR controller Back = hold for turbo */
          { const Uint8 *ks = SDL_GetKeyboardState(NULL);
-@@ -3690,7 +3770,31 @@ session_begin:;
+@@ -3690,7 +3771,30 @@ session_begin:;
  #if GENESIS_HAS_RECOMP_NET
            if (genesis_netplay_active()) turbo = 0;
  #endif
@@ -265,7 +420,7 @@ index 60a0cce..9ddc598 100644
 +           * 1x..GENESIS_FF_MAX (default 128x), quadratic for fine control at
 +           * low speeds. Every guest frame still runs; only every n-th frame
 +           * is presented, so the pacer keeps the display rate and the guest
-+           * runs n times as fast. Audio mutes like turbo while active. */
++           * runs n times as fast. Playback is selected after the guest frame. */
 +          { int rt = gamepad_right_trigger();
 +            double x = rt <= 2000 ? 0.0 : (double)(rt - 2000) / 30767.0;
 +            if (x > 1.0) x = 1.0;
@@ -284,23 +439,31 @@ index 60a0cce..9ddc598 100644
 +            if (ff_active && ff_acc >= ff_speed) ff_acc = ff_speed - 1.0; }
 +          /* HD frame only for frames that will be presented. */
 +          g_hd_frame_request = s_hd_on && !benchmark_frames &&
-+                               (!ff_active || ff_acc + 1.0 >= ff_speed);
-+          audio_set_playback_enabled(!turbo && !ff_active); }
++                               (!ff_active || ff_acc + 1.0 >= ff_speed); }
  
  #if GENESIS_HAS_RECOMP_NET
          if (genesis_netplay_active()) {
-@@ -3948,8 +4052,8 @@ session_begin:;
+@@ -3947,9 +4051,16 @@ session_begin:;
+          * WAV capture lives inside audio_flush â€” keep flushing while a WAV
           * is being recorded so --wav works with --turbo for headless
           * paired captures. */
-         { extern int audio_wav_active(void);
+-        { extern int audio_wav_active(void);
 -          if (!turbo || audio_wav_active())
 -            audio_flush(frame_num, !turbo,
-+          if (!(turbo || ff_active) || audio_wav_active())
-+            audio_flush(frame_num, !(turbo || ff_active),
++        {
++          int playback_rate = 0;
++          if (!turbo && g_game_ff_audio >= 0) {
++              if (!ff_active) playback_rate = 1;
++              else if (g_game_ff_audio > 0 && (ff_speed == 2.0 || ff_speed == 4.0))
++                  playback_rate = (int)ff_speed;
++          }
++          audio_set_playback_rate(playback_rate);
++          if (playback_rate || audio_wav_active())
++            audio_flush(frame_num, playback_rate != 0,
                          (const int16_t *)s_fm_accum, s_fm_count,
                          (const int16_t *)s_psg_accum, s_psg_count); }
  
-@@ -4063,10 +4167,19 @@ session_begin:;
+@@ -4063,10 +4174,19 @@ session_begin:;
              runner_sram_autosave_tick(frame_num);
  
          FRAME_PHASE(5);
@@ -321,7 +484,7 @@ index 60a0cce..9ddc598 100644
          const uint32_t *present_src = s_framebuf;
  #if RECOMP_LAUNCHER
          if (!g_game_spec.video && s_runtime_ui.view_mode == RECOMP_RUNTIME_UI_VIEW_ADAPTIVE
-@@ -4188,6 +4301,25 @@ session_begin:;
+@@ -4188,6 +4308,25 @@ session_begin:;
              }
              peer_view_was_active = peer_view_is_active;
          }
@@ -347,7 +510,7 @@ index 60a0cce..9ddc598 100644
          SDL_RenderCopy(renderer, frame_texture, &src, NULL);
  #if GENESIS_HAS_RECOMP_NET
          /* Process the peer INPUT and emit our CONFIRM before the blocking
-@@ -4289,7 +4421,7 @@ session_begin:;
+@@ -4289,7 +4428,7 @@ session_begin:;
              (void)genesis_netplay_poll_admit();
  #endif
  

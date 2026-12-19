@@ -115,7 +115,7 @@ ALIGN_STRING_ADDRS = {
     # Standard-mode & System menu (4-cell, all truly centered!)
     0x0EF3E6: "center",  # 狀況表 (standard mode)
     0x0EF41C: "center",  # 記錄
-    0x0EF428: "center",  # 音效
+    0x0EF428: "center",  # 背景音樂
     0x0EF42D: "center",  # 操作
     0x0EF433: "center",  # 索敵
     0x0EF43A: "center",  # 天候
@@ -127,6 +127,9 @@ ALIGN_STRING_ADDRS = {
     # Record submenu & Quit/Confirm buttons (truly centered!)
     0x0EF247: "center",  # 結束
     0x0EF250: "center",  # 取消
+    # Production dialog ($00F76C), including the variant with units to deploy.
+    0x0EF24D: "center",  # 生產 (dialog title and action)
+    0x0EF266: "center",  # 配置
     0x0EF253: "center",  # 結束 (Record menu bottom row — fixes 圖2!)
     0x0EF34F: "center",  # 執行
     0x0EF354: "center",  # 取消
@@ -186,13 +189,15 @@ UI_SHORT_8X8 = [
     (0x0EF1CB, 2, "數量", "center"),  # Nn (Unit list)
     (0x0EF1D2, 3, "燃料", "center"),  # GAS (Unit list)
     (0x0EF1DB, 3, "狀態", "center"),  # Cnd (Unit list)
-    (0x0EF1DF, 3, "回合", "center"),  # Trn
-    (0x0EF1E3, 3, "補給", "center"),  # Spl
-    (0x0EF1EF, 3, "待命", "center"),  # GO
-    (0x0EF1F3, 3, "高度", "center"),  # Alt
+    (0x0EF1DF, 3, "搭載中", "center"),  # TRN (Unit list)
+    (0x0EF1E3, 3, "已補給", "center"),  # SPL (Unit list)
+    (0x0EF1EF, 3, "可行動", "center"),  # GO (Unit list)
+    (0x0EF1F3, 3, "未配置", "center"),  # ALT (Unit list)
     (0x0EF5E2, 3, "期限：", "left"),  # END (Status bottom-left, tight next to date)
     (0x0EF5E6, 3, "合計", "center"),  # ALL (Status bottom-right)
     (0x0EF615, 3, "合計", "center"),  # ALL (Dev screen)
+    # 8x8 unit status; the 16x16 turn screen redirects this address to 期限.
+    (0x0EF1E7, 3, "已行動", "center"),  # END (Unit list)
 ]
 
 # Battle screen 7-byte 8x8 strings (normal-spacing centered Chinese!)

@@ -266,6 +266,8 @@ static void auto_ff_vint(void)
     double target = 0.0;
     if (s_ff_on && g_ram[AD_RAM_CPU_TURN] == 1u && !s_sysmenu_open)
         target = battle ? ff_battle_factor() : s_auto_ff;
+    /* Mute thinking as soon as it is detected, even before the speed settles. */
+    g_game_ff_audio = target <= 1.0 ? 0 : battle ? 1 : -1;
     if (target != pending) { pending = target; settled = 0; }
     double before = g_game_ff_request;
     if (target <= g_game_ff_request) g_game_ff_request = target;
@@ -660,9 +662,77 @@ static void campaign_start_date(void)
 static int s_set_draw;          /* the draw handler runs for our row: 1 HD map, 2 Language, 3 Fast enemy turn, 4 Enemy battles */
 static uint8_t s_set_saved;
 
+/* Synthesize direction taps after the original code has sampled both pads.
+ * Preserve the action-button bits in the held and newly pressed bytes. */
+#define AD_SITE_PADS_READ       0x005114u
+#define AD_SITE_LIST_REPEAT     0x007E3Eu
+#define AD_SITE_MAP_DIRECTION   0x008822u
+#define AD_SITE_UNLOAD_DIRECTION 0x00C592u
+#define AD_RAM_PAD_ONE          0x0140u
+#define AD_RAM_LIST_TIMER       0x0122u
+#define AD_DIRECTION_MASK       0x0Fu
+#define AD_DIRECTION_FIRST_WAIT 15u
+#define AD_DIRECTION_REPEAT     6u
+#define AD_MAP_DIRECTION_WINDOW  6u
+#define AD_UNLOAD_DIRECTION_WINDOW 16u
+
+static uint8_t s_direction_held[2];
+static uint8_t s_direction_wait[2];
+static uint8_t s_pending_direction;
+static uint8_t s_pending_direction_age;
+
+static void ad_direction_input(void)
+{
+    for (unsigned player = 0; player < 2; ++player) {
+        uint8_t *pad = &g_ram[AD_RAM_PAD_ONE + player * 2];
+        uint8_t held = pad[0] & AD_DIRECTION_MASK;
+        uint8_t step = 0;
+        if (held != s_direction_held[player]) {
+            s_direction_held[player] = held;
+            s_direction_wait[player] = AD_DIRECTION_FIRST_WAIT;
+            step = held;
+        } else if (held && --s_direction_wait[player] == 0) {
+            s_direction_wait[player] = AD_DIRECTION_REPEAT;
+            step = held;
+        }
+        pad[0] = (pad[0] & ~AD_DIRECTION_MASK) | step;
+        pad[1] = (pad[1] & ~AD_DIRECTION_MASK) | step;
+    }
+    /* Map movement and unload placement poll less often than the pad.
+     * Unload placement waits seven frames between direction reads. */
+    if (g_ram[AD_RAM_PAD_ONE] & AD_DIRECTION_MASK) {
+        s_pending_direction = g_ram[AD_RAM_PAD_ONE] & AD_DIRECTION_MASK;
+        s_pending_direction_age = AD_UNLOAD_DIRECTION_WINDOW;
+    } else if (s_pending_direction_age && --s_pending_direction_age == 0) {
+        s_pending_direction = 0;
+    }
+}
+
 static int ad_instruction_hook(uint32_t pc)
 {
     switch (pc) {
+    case AD_SITE_PADS_READ:
+        ad_direction_input();
+        return 0;
+    case AD_SITE_LIST_REPEAT:
+        /* The list normally polls every six frames. Let it see a one-frame
+         * direction tap immediately so brief presses cannot fall in the gap. */
+        if (g_ram[AD_RAM_PAD_ONE] & AD_DIRECTION_MASK) {
+            if (g_ram[AD_RAM_LIST_TIMER] < AD_DIRECTION_REPEAT)
+                g_ram[AD_RAM_LIST_TIMER] = AD_DIRECTION_REPEAT;
+            s_pending_direction = 0;
+        }
+        return 0;
+    case AD_SITE_MAP_DIRECTION:
+    case AD_SITE_UNLOAD_DIRECTION: {
+        uint8_t step = s_pending_direction;
+        if (pc == AD_SITE_MAP_DIRECTION &&
+            s_pending_direction_age <= AD_UNLOAD_DIRECTION_WINDOW - AD_MAP_DIRECTION_WINDOW)
+            step = 0;
+        g_ram[AD_RAM_PAD_ONE] = (g_ram[AD_RAM_PAD_ONE] & ~AD_DIRECTION_MASK) | step;
+        s_pending_direction = 0;
+        return 0;
+    }
     case AD_SITE_TITLE_TABLE:
         if (start_texts()) title_append_row();
         return 0;
@@ -858,6 +928,7 @@ static int ad_instruction_hook(uint32_t pc)
     case AD_SITE_SYSMENU_OPEN:
         s_sysmenu_open = 1;
         g_game_ff_request = 0.0;
+        g_game_ff_audio = 0;
         return 0;
     case AD_SITE_SYSMENU_DONE:
         s_sysmenu_open = 0;
