@@ -1,4 +1,4 @@
-# Advanced Daisenryaku —《大戰略：德意志電擊作戰》繁體中文重編譯版
+# Advanced Daisenryaku — 繁體中文重編譯版
 
 以 1991 年 Mega Drive 日文版《大戰略：德意志電擊作戰》為基礎的非官方繁體中文化專案。透過靜態重編譯方式在 Windows 上原生執行，提供完整的繁體中文翻譯，並改善畫面、操作與快轉體驗。macOS 與 Linux 版列入後續規劃。
 
